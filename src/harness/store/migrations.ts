@@ -320,9 +320,11 @@ export function applyNumberedMigrations(
   component: string,
   migrations: NumberedMigration[],
 ): void {
+  validateMigrationCatalog(migrations);
   ensureHistorySchemaMigrationsTable(db);
 
   const appliedVersions = getAppliedVersions(db, component);
+  validateAppliedHistory(component, migrations, appliedVersions);
   for (const migration of migrations) {
     if (appliedVersions.has(migration.version)) continue;
     runMigration(db, component, migration);
@@ -385,9 +387,21 @@ function migrateLegacyHarnessLedger(db: DatabaseSync): void {
         "Legacy harness data detected; refusing to rebuild schema_migrations or drop harness tables",
       );
     }
+    const legacyRows = db.prepare(`
+      SELECT name, version, applied_at
+      FROM schema_migrations
+      ORDER BY name
+    `).all() as Array<{ name: string; version: number; applied_at: number }>;
     dropHarnessTables(db);
     db.exec("DROP TABLE schema_migrations;");
     createHistorySchemaMigrationsTable(db);
+    for (const row of legacyRows) {
+      if (row.name === HARNESS_COMPONENT) continue;
+      db.prepare(`
+        INSERT INTO schema_migrations (component, version, name, applied_at)
+        VALUES (?, ?, ?, ?)
+      `).run(row.name, row.version, `legacy_import:${row.name}`, row.applied_at);
+    }
     db.exec("COMMIT;");
   } catch (error) {
     try {
@@ -420,6 +434,46 @@ function getAppliedVersions(db: DatabaseSync, component: string): Set<number> {
   `).all(component) as Array<{ version: number }>;
 
   return new Set(rows.map((row) => row.version));
+}
+
+function validateMigrationCatalog(migrations: NumberedMigration[]): void {
+  for (let idx = 0; idx < migrations.length; idx += 1) {
+    const expectedVersion = idx + 1;
+    const version = migrations[idx]?.version;
+    if (!Number.isInteger(version) || version <= 0) {
+      throw new HarnessMigrationError(`Migration version must be a positive integer at index ${idx}`);
+    }
+    if (version !== expectedVersion) {
+      throw new HarnessMigrationError(
+        `Migration catalog must start at 1 and be contiguous; expected version ${expectedVersion} but found ${version}`,
+      );
+    }
+  }
+}
+
+function validateAppliedHistory(
+  component: string,
+  migrations: NumberedMigration[],
+  appliedVersions: Set<number>,
+): void {
+  const bundledVersions = new Set(migrations.map((migration) => migration.version));
+  const maxBundledVersion = migrations.length;
+  const sortedApplied = [...appliedVersions].sort((a, b) => a - b);
+
+  if (sortedApplied.some((version) => version > maxBundledVersion || !bundledVersions.has(version))) {
+    throw new HarnessMigrationError(
+      `Applied migration history for ${component} is ahead of or incompatible with bundled catalog`,
+    );
+  }
+
+  for (let idx = 0; idx < sortedApplied.length; idx += 1) {
+    const expectedVersion = idx + 1;
+    if (sortedApplied[idx] !== expectedVersion) {
+      throw new HarnessMigrationError(
+        `Applied migration history for ${component} must be a continuous prefix of the bundled catalog`,
+      );
+    }
+  }
 }
 
 function runMigration(db: DatabaseSync, component: string, migration: NumberedMigration): void {

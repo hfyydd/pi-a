@@ -13,8 +13,8 @@
     "build": "cd frontend && npm run build && cd .. && deno run --allow-read --allow-write scripts/gen-frontend.ts && deno desktop --output Pi-a.app --icon resources/app-icon.png --allow-read --allow-write --allow-env --allow-net --allow-ffi --allow-sys --allow-run --allow-scripts main.ts",
     "package": "cd frontend && npm run build && cd .. && deno run --allow-read --allow-write scripts/gen-frontend.ts",
     "app": "sh scripts/start-app.sh",
-    "test": "deno test --allow-read --allow-write",
-    "test:harness": "deno test --allow-read --allow-write tests/harness/migrations_test.ts"
+    "test": "deno test --allow-read --allow-write --allow-env --allow-net=127.0.0.1",
+    "test:harness": "deno test --allow-read --allow-write --allow-env tests/harness"
   },
   "imports": {
     "@earendil-works/pi-agent-core": "npm:@earendil-works/pi-agent-core@0.80.3",

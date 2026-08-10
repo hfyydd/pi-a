@@ -58,6 +58,15 @@ function toPlainRows<T extends Record<string, unknown>>(rows: T[]): T[] {
   return rows.map((row) => ({ ...row }));
 }
 
+function tableExists(db: DatabaseSync, table: string): boolean {
+  const row = db.prepare(`
+    SELECT name
+    FROM sqlite_master
+    WHERE type = 'table' AND name = ?
+  `).get(table) as { name: string } | undefined;
+  return row?.name === table;
+}
+
 Deno.test("applyHarnessMigrations creates harness schema version 1 with sqlite pragmas", async () => {
   const tempDb = createTempDatabase("create");
   try {
@@ -356,6 +365,54 @@ Deno.test("applyHarnessMigrations fail-closes on legacy harness data without mut
   }
 });
 
+Deno.test("applyHarnessMigrations preserves non-harness legacy history when rebuilding an empty harness ledger", async () => {
+  const tempDb = createTempDatabase("legacy-empty");
+  try {
+    const mod = await loadHarnessMigrations();
+
+    tempDb.db.exec(`
+      CREATE TABLE schema_migrations (
+        name TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+      INSERT INTO schema_migrations (name, version, applied_at)
+      VALUES ('harness', 1, 111);
+      INSERT INTO schema_migrations (name, version, applied_at)
+      VALUES ('other_component', 7, 222);
+      CREATE TABLE harness_runs (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+
+    mod.applyHarnessMigrations(tempDb.db);
+
+    const history = tempDb.db.prepare(`
+      SELECT component, version, applied_at
+      FROM schema_migrations
+      ORDER BY component, version
+    `).all() as Array<{ component: string; version: number; applied_at: number }>;
+    assert.equal(history.length, 2);
+    const plainHistory = toPlainRows(history);
+    assert.deepEqual(
+      plainHistory.find((row) => row.component === "other_component"),
+      { component: "other_component", version: 7, applied_at: 222 },
+    );
+    const harnessRow = plainHistory.find((row) => row.component === "harness");
+    assert.equal(harnessRow?.version, 1);
+    assert.equal(typeof harnessRow?.applied_at, "number");
+    assert.equal((harnessRow?.applied_at ?? 0) > 0, true);
+
+    const runColumns = new Set(getColumnNames(tempDb.db, "harness_runs"));
+    assert.equal(runColumns.has("conversation_id"), true);
+    assert.equal(runColumns.has("trigger_type"), true);
+  } finally {
+    tempDb.cleanup();
+  }
+});
+
 Deno.test("applyNumberedMigrations appends ordered history and is idempotent", async () => {
   const tempDb = createTempDatabase("runner-ok");
   try {
@@ -483,6 +540,138 @@ Deno.test("applyNumberedMigrations rolls back failed versions and preserves prio
 
     const alphaRows = tempDb.db.prepare(`SELECT COUNT(*) AS count FROM test_alpha_fail;`).get() as { count: number };
     assert.equal(alphaRows.count, 1);
+  } finally {
+    tempDb.cleanup();
+  }
+});
+
+Deno.test("applyNumberedMigrations rejects invalid catalogs before any side effects", async () => {
+  const tempDb = createTempDatabase("runner-invalid");
+  try {
+    const mod = await loadHarnessMigrations();
+
+    for (const migrations of [
+      [
+        { version: 2, name: "v2", sql: "CREATE TABLE invalid_order_a (id INTEGER PRIMARY KEY);" },
+        { version: 1, name: "v1", sql: "CREATE TABLE invalid_order_b (id INTEGER PRIMARY KEY);" },
+      ],
+      [
+        { version: 1, name: "v1", sql: "CREATE TABLE duplicate_a (id INTEGER PRIMARY KEY);" },
+        { version: 1, name: "v1-dup", sql: "CREATE TABLE duplicate_b (id INTEGER PRIMARY KEY);" },
+      ],
+      [
+        { version: 1, name: "v1", sql: "CREATE TABLE gap_a (id INTEGER PRIMARY KEY);" },
+        { version: 3, name: "v3", sql: "CREATE TABLE gap_b (id INTEGER PRIMARY KEY);" },
+      ],
+    ]) {
+      assert.throws(
+        () => mod.applyNumberedMigrations(tempDb.db, "invalid_catalog", migrations),
+        (error) => error instanceof mod.HarnessMigrationError,
+      );
+    }
+
+    assert.equal(tableExists(tempDb.db, "schema_migrations"), false);
+    for (const tableName of [
+      "invalid_order_a",
+      "invalid_order_b",
+      "duplicate_a",
+      "duplicate_b",
+      "gap_a",
+      "gap_b",
+    ]) {
+      assert.equal(tableExists(tempDb.db, tableName), false, `unexpected table ${tableName}`);
+    }
+  } finally {
+    tempDb.cleanup();
+  }
+});
+
+Deno.test("applyNumberedMigrations fail-closes when DB history is ahead of bundled catalog", async () => {
+  const tempDb = createTempDatabase("runner-ahead");
+  try {
+    const mod = await loadHarnessMigrations();
+
+    tempDb.db.exec(`
+      CREATE TABLE schema_migrations (
+        component TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL,
+        PRIMARY KEY (component, version)
+      );
+      INSERT INTO schema_migrations (component, version, name, applied_at) VALUES
+        ('ahead_component', 1, 'v1', 10),
+        ('ahead_component', 2, 'v2', 20),
+        ('ahead_component', 3, 'v3', 30);
+    `);
+
+    const beforeHistory = tempDb.db.prepare(`
+      SELECT component, version, name, applied_at
+      FROM schema_migrations
+      WHERE component = 'ahead_component'
+      ORDER BY version
+    `).all() as Array<{ component: string; version: number; name: string; applied_at: number }>;
+
+    assert.throws(
+      () =>
+        mod.applyNumberedMigrations(tempDb.db, "ahead_component", [
+          { version: 1, name: "v1", sql: "CREATE TABLE ahead_one (id INTEGER PRIMARY KEY);" },
+          { version: 2, name: "v2", sql: "CREATE TABLE ahead_two (id INTEGER PRIMARY KEY);" },
+        ]),
+      (error) => error instanceof mod.HarnessMigrationError,
+    );
+
+    const afterHistory = tempDb.db.prepare(`
+      SELECT component, version, name, applied_at
+      FROM schema_migrations
+      WHERE component = 'ahead_component'
+      ORDER BY version
+    `).all() as Array<{ component: string; version: number; name: string; applied_at: number }>;
+    assert.deepEqual(toPlainRows(afterHistory), toPlainRows(beforeHistory));
+    assert.equal(tableExists(tempDb.db, "ahead_one"), false);
+    assert.equal(tableExists(tempDb.db, "ahead_two"), false);
+  } finally {
+    tempDb.cleanup();
+  }
+});
+
+Deno.test("applyNumberedMigrations fail-closes when applied history is not a continuous prefix", async () => {
+  const tempDb = createTempDatabase("runner-prefix");
+  try {
+    const mod = await loadHarnessMigrations();
+
+    tempDb.db.exec(`
+      CREATE TABLE schema_migrations (
+        component TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL,
+        PRIMARY KEY (component, version)
+      );
+      INSERT INTO schema_migrations (component, version, name, applied_at)
+      VALUES ('prefix_component', 2, 'v2', 20);
+    `);
+
+    assert.throws(
+      () =>
+        mod.applyNumberedMigrations(tempDb.db, "prefix_component", [
+          { version: 1, name: "v1", sql: "CREATE TABLE prefix_one (id INTEGER PRIMARY KEY);" },
+          { version: 2, name: "v2", sql: "CREATE TABLE prefix_two (id INTEGER PRIMARY KEY);" },
+        ]),
+      (error) => error instanceof mod.HarnessMigrationError,
+    );
+
+    const history = tempDb.db.prepare(`
+      SELECT component, version, name, applied_at
+      FROM schema_migrations
+      WHERE component = 'prefix_component'
+      ORDER BY version
+    `).all() as Array<{ component: string; version: number; name: string; applied_at: number }>;
+    assert.deepEqual(toPlainRows(history), [
+      { component: "prefix_component", version: 2, name: "v2", applied_at: 20 },
+    ]);
+    assert.equal(tableExists(tempDb.db, "prefix_one"), false);
+    assert.equal(tableExists(tempDb.db, "prefix_two"), false);
   } finally {
     tempDb.cleanup();
   }
