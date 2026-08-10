@@ -4,14 +4,36 @@ export const HARNESS_SCHEMA_VERSION = 1;
 
 const HARNESS_COMPONENT = "harness";
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
+const HARNESS_TABLES = [
+  "harness_artifact_relations",
+  "harness_artifact_links",
+  "harness_evaluations",
+  "harness_context_segments",
+  "harness_checkpoints",
+  "harness_events",
+  "harness_policy_grants",
+  "harness_gates",
+  "harness_policy_decisions",
+  "harness_tool_attempts",
+  "harness_tool_invocations",
+  "harness_steps",
+  "harness_runs",
+] as const;
 
-interface HarnessMigration {
+export interface NumberedMigration {
   version: number;
   name: string;
   sql: string;
 }
 
-const MIGRATIONS: HarnessMigration[] = [
+export class HarnessMigrationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HarnessMigrationError";
+  }
+}
+
+const MIGRATIONS: NumberedMigration[] = [
   {
     version: 1,
     name: "create_harness_core_schema",
@@ -289,12 +311,21 @@ const MIGRATIONS: HarnessMigration[] = [
 
 export function applyHarnessMigrations(db: DatabaseSync): void {
   configureSqlite(db);
+  reconcileHarnessMigrationLedger(db);
+  applyNumberedMigrations(db, HARNESS_COMPONENT, MIGRATIONS);
+}
+
+export function applyNumberedMigrations(
+  db: DatabaseSync,
+  component: string,
+  migrations: NumberedMigration[],
+): void {
   ensureHistorySchemaMigrationsTable(db);
 
-  const appliedVersions = getAppliedVersions(db);
-  for (const migration of MIGRATIONS) {
+  const appliedVersions = getAppliedVersions(db, component);
+  for (const migration of migrations) {
     if (appliedVersions.has(migration.version)) continue;
-    runMigration(db, migration);
+    runMigration(db, component, migration);
   }
 }
 
@@ -302,6 +333,29 @@ function configureSqlite(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
   db.exec("PRAGMA journal_mode = WAL;");
+}
+
+function reconcileHarnessMigrationLedger(db: DatabaseSync): void {
+  if (!tableExists(db, "schema_migrations")) {
+    return;
+  }
+
+  const columns = new Set(getTableColumns(db, "schema_migrations"));
+  if (
+    columns.has("component") &&
+    columns.has("version") &&
+    columns.has("name") &&
+    columns.has("applied_at")
+  ) {
+    return;
+  }
+
+  if (columns.has("name") && columns.has("version") && columns.has("applied_at")) {
+    migrateLegacyHarnessLedger(db);
+    return;
+  }
+
+  throw new HarnessMigrationError("Unsupported schema_migrations table shape");
 }
 
 function ensureHistorySchemaMigrationsTable(db: DatabaseSync): void {
@@ -320,17 +374,17 @@ function ensureHistorySchemaMigrationsTable(db: DatabaseSync): void {
     return;
   }
 
-  if (columns.has("name") && columns.has("version") && columns.has("applied_at")) {
-    rebuildLegacyHarnessSchema(db);
-    return;
-  }
-
-  throw new Error("Unsupported schema_migrations table shape");
+  throw new HarnessMigrationError("schema_migrations must use numbered history format");
 }
 
-function rebuildLegacyHarnessSchema(db: DatabaseSync): void {
+function migrateLegacyHarnessLedger(db: DatabaseSync): void {
   db.exec("BEGIN IMMEDIATE;");
   try {
+    if (legacyHarnessTablesContainData(db)) {
+      throw new HarnessMigrationError(
+        "Legacy harness data detected; refusing to rebuild schema_migrations or drop harness tables",
+      );
+    }
     dropHarnessTables(db);
     db.exec("DROP TABLE schema_migrations;");
     createHistorySchemaMigrationsTable(db);
@@ -357,18 +411,18 @@ function createHistorySchemaMigrationsTable(db: DatabaseSync): void {
   `);
 }
 
-function getAppliedVersions(db: DatabaseSync): Set<number> {
+function getAppliedVersions(db: DatabaseSync, component: string): Set<number> {
   const rows = db.prepare(`
     SELECT version
     FROM schema_migrations
     WHERE component = ?
     ORDER BY version
-  `).all(HARNESS_COMPONENT) as Array<{ version: number }>;
+  `).all(component) as Array<{ version: number }>;
 
   return new Set(rows.map((row) => row.version));
 }
 
-function runMigration(db: DatabaseSync, migration: HarnessMigration): void {
+function runMigration(db: DatabaseSync, component: string, migration: NumberedMigration): void {
   const appliedAt = Date.now();
   db.exec("BEGIN IMMEDIATE;");
   try {
@@ -376,7 +430,7 @@ function runMigration(db: DatabaseSync, migration: HarnessMigration): void {
     db.prepare(`
       INSERT INTO schema_migrations (component, version, name, applied_at)
       VALUES (?, ?, ?, ?)
-    `).run(HARNESS_COMPONENT, migration.version, migration.name, appliedAt);
+    `).run(component, migration.version, migration.name, appliedAt);
     db.exec("COMMIT;");
   } catch (error) {
     try {
@@ -403,22 +457,19 @@ function getTableColumns(db: DatabaseSync, tableName: string): string[] {
   return rows.map((row) => row.name);
 }
 
+function legacyHarnessTablesContainData(db: DatabaseSync): boolean {
+  for (const tableName of HARNESS_TABLES) {
+    if (!tableExists(db, tableName)) continue;
+    const row = db.prepare(`SELECT COUNT(*) AS count FROM ${tableName};`).get() as {
+      count: number;
+    };
+    if (row.count > 0) return true;
+  }
+  return false;
+}
+
 function dropHarnessTables(db: DatabaseSync): void {
-  for (const tableName of [
-    "harness_artifact_relations",
-    "harness_artifact_links",
-    "harness_evaluations",
-    "harness_context_segments",
-    "harness_checkpoints",
-    "harness_events",
-    "harness_policy_grants",
-    "harness_gates",
-    "harness_policy_decisions",
-    "harness_tool_attempts",
-    "harness_tool_invocations",
-    "harness_steps",
-    "harness_runs",
-  ]) {
+  for (const tableName of HARNESS_TABLES) {
     db.exec(`DROP TABLE IF EXISTS ${tableName};`);
   }
 }
