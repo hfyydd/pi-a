@@ -3,6 +3,7 @@
 // MVP：初始化 + tool_audit_log 表验证连通。完整 schema 见 03 文档 §六
 
 import { DatabaseSync } from "node:sqlite";
+import { applyHarnessMigrations } from "../harness/store/migrations.ts";
 
 let db: DatabaseSync | null = null;
 
@@ -29,6 +30,8 @@ export function initDb(): DatabaseSync {
   } catch { /* 已存在 */ }
 
   db = new DatabaseSync(DB_PATH);
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
 
   // MVP 最小 schema：工具审计日志（验证连通）
@@ -227,6 +230,8 @@ export function initDb(): DatabaseSync {
   addColumn("automations", "valid_from", "INTEGER");
   addColumn("automations", "valid_until", "INTEGER");
   addColumn("automations", "push_to_wxmp", "INTEGER DEFAULT 0");
+
+  applyHarnessMigrations(db);
 
   console.log(`[db] 已初始化: ${DB_PATH}`);
   return db;
