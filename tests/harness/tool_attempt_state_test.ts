@@ -134,6 +134,40 @@ Deno.test("transitionAttempt enforces lifecycle edges and recoverInterruptedAtte
   );
   assert.equal(preservedConfirmed.effectState, "confirmed");
 
+  const startedRolledBack = {
+    ...prepared,
+    id: "attempt-rolled-back",
+    status: "started",
+    effectState: "rolled_back",
+    version: 6,
+    timestamps: {
+      ...prepared.timestamps,
+      updatedAt: 23,
+      startedAt: 23,
+    },
+  } as const;
+  const recoveredRolledBack = domain.recoverInterruptedAttempt(
+    startedRolledBack,
+    35,
+  );
+  assert.equal(recoveredRolledBack.status, "unknown");
+  assert.equal(recoveredRolledBack.effectState, "rolled_back");
+  assert.equal(recoveredRolledBack.version, 7);
+  assert.deepEqual(recoveredRolledBack.timestamps, {
+    createdAt: 10,
+    updatedAt: 35,
+    startedAt: 23,
+    finishedAt: 35,
+  });
+  assert.equal(startedRolledBack.status, "started");
+  assert.equal(startedRolledBack.effectState, "rolled_back");
+  assert.equal(startedRolledBack.version, 6);
+  assert.deepEqual(startedRolledBack.timestamps, {
+    createdAt: 10,
+    updatedAt: 23,
+    startedAt: 23,
+  });
+
   assert.throws(
     () => domain.transitionAttempt(succeeded, "started", 40),
     (error: unknown) =>
@@ -259,6 +293,17 @@ Deno.test("mayAutoRetry only allows unknown attempts that remain safe to retry",
       {
         ...attemptOne,
         invocationId: "invoke-conditional",
+        effectState: "unknown",
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    domain.mayAutoRetry(
+      nonIdempotentInvocation,
+      {
+        ...attemptOne,
+        invocationId: "invoke-non-idempotent",
         effectState: "unknown",
       },
     ),
