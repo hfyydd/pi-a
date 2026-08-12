@@ -66,6 +66,74 @@ function cosineSim(a: Map<string, number>, b: Map<string, number>): number {
   return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 
+/** 向量余弦相似度计算 */
+function vectorCosineSim(v1: number[], v2: number[]): number {
+  if (v1.length !== v2.length || v1.length === 0) return 0;
+  let dot = 0, normA = 0, normB = 0;
+  for (let i = 0; i < v1.length; i++) {
+    dot += v1[i] * v2[i];
+    normA += v1[i] * v1[i];
+    normB += v2[i] * v2[i];
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+/** 使用已配置的 provider 密钥与接口尝试获取 Embedding 向量 (Sprint 3 & 4) */
+async function fetchEmbedding(textInput: string | string[]): Promise<number[][] | null> {
+  try {
+    const { getSetting } = await import("../../settings/node/store.ts");
+    const { getApiKey } = await import("../../../infra/keychain.ts");
+
+    const defaultProvider = getSetting("defaultProvider", "openai");
+    const customProvidersRaw = getSetting("customProviders", "[]");
+    let customProviders: any[] = [];
+    try { customProviders = JSON.parse(customProvidersRaw); } catch {}
+    const matchedCustom = customProviders.find((p) => p.id === defaultProvider || p.name === defaultProvider);
+
+    let apiKey = (await getApiKey(defaultProvider)) || matchedCustom?.apiKey || Deno.env.get("OPENAI_API_KEY") || Deno.env.get("DEEPSEEK_API_KEY");
+
+    if (!apiKey) return null;
+
+    let baseUrl = matchedCustom?.baseUrl || matchedCustom?.api_base || "";
+    if (!baseUrl) {
+      if (defaultProvider === "deepseek") {
+        baseUrl = "https://api.deepseek.com/v1";
+      } else if (defaultProvider === "zhipu") {
+        baseUrl = "https://open.bigmodel.cn/api/paas/v4";
+      } else {
+        baseUrl = "https://api.openai.com/v1";
+      }
+    }
+
+    const endpoint = baseUrl.endsWith("/embeddings")
+      ? baseUrl
+      : `${baseUrl.replace(/\/+$/, "")}/embeddings`;
+
+    const input = Array.isArray(textInput) ? textInput : [textInput];
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "text-embedding-3-small",
+        input,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.data || !Array.isArray(data.data)) return null;
+    return data.data.map((item: any) => item.embedding);
+  } catch (e) {
+    console.warn("[rag-embedding] Embedding API 不可用，静默降级为 TF-IDF 关键词检索:", (e as Error).message);
+    return null;
+  }
+}
+
 export interface Chunk {
   id: string;
   docPath: string;
@@ -74,19 +142,29 @@ export interface Chunk {
   createdAt: number;
 }
 
-/** 索引文档：分块 + 关键词频存 DB */
+export interface SearchChunkResult {
+  text: string;
+  score: number;
+  docPath: string;
+  chunkIndex: number;
+  mode: "vector" | "keyword"; // 明确标注检索模式！
+}
+
+/** 索引文档：分块 + 关键词频与向量存 DB */
 export async function indexDoc(path: string): Promise<number> {
   const { text } = await readDoc(path);
   if (!text.trim()) return 0;
   const db = getDb();
   db.prepare("DELETE FROM doc_chunks WHERE doc_path = ?").run(path);
   const chunks = splitText(text);
+  const embeddings = await fetchEmbedding(chunks);
   const now = Date.now();
   for (let i = 0; i < chunks.length; i++) {
     const tf = termFreq(tokenize(chunks[i]));
+    const embStr = embeddings && embeddings[i] ? JSON.stringify(embeddings[i]) : null;
     db.prepare(
-      "INSERT INTO doc_chunks (id, doc_path, chunk_index, text, keywords, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(uuid(), path, i, chunks[i], JSON.stringify([...tf.entries()]), now);
+      "INSERT INTO doc_chunks (id, doc_path, chunk_index, text, keywords, embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(uuid(), path, i, chunks[i], JSON.stringify([...tf.entries()]), embStr, now);
   }
   return chunks.length;
 }
@@ -105,20 +183,40 @@ export function deleteIndex(docPath: string): void {
   db.prepare("DELETE FROM doc_chunks WHERE doc_path = ?").run(docPath);
 }
 
-/** 检索相关块（TF-IDF 余弦相似度） */
+/** 检索相关块（支持向量余弦相似度 & TF-IDF 关键词检索回退） */
 export async function searchChunks(
   query: string,
   docPath?: string,
   topK = 5,
-): Promise<{ text: string; score: number; docPath: string; chunkIndex: number }[]> {
+): Promise<SearchChunkResult[]> {
   const db = getDb();
-  const qTf = termFreq(tokenize(query));
-  const rows = (docPath
-    ? db.prepare("SELECT text, keywords, doc_path as docPath, chunk_index as chunkIndex FROM doc_chunks WHERE doc_path = ?").all(docPath)
-    : db.prepare("SELECT text, keywords, doc_path as docPath, chunk_index as chunkIndex FROM doc_chunks").all()
-  ) as unknown as { text: string; keywords: string; docPath: string; chunkIndex: number }[];
 
-  // 计算 IDF（文档频率：每个 term 出现在多少 chunk 里）
+  // 1. 尝试向量检索
+  const qEmbeddings = await fetchEmbedding(query);
+  const qVector = qEmbeddings && qEmbeddings[0] ? qEmbeddings[0] : null;
+
+  const rows = (docPath
+    ? db.prepare("SELECT text, keywords, embedding, doc_path as docPath, chunk_index as chunkIndex FROM doc_chunks WHERE doc_path = ?").all(docPath)
+    : db.prepare("SELECT text, keywords, embedding, doc_path as docPath, chunk_index as chunkIndex FROM doc_chunks").all()
+  ) as unknown as { text: string; keywords: string; embedding?: string; docPath: string; chunkIndex: number }[];
+
+  const hasDocEmbeddings = rows.some((r) => r.embedding);
+
+  if (qVector && hasDocEmbeddings) {
+    const scored = rows
+      .map((r) => {
+        let vec: number[] | null = null;
+        try { if (r.embedding) vec = JSON.parse(r.embedding); } catch {}
+        const score = vec ? vectorCosineSim(qVector, vec) : 0;
+        return { text: r.text, docPath: r.docPath, chunkIndex: r.chunkIndex, score, mode: "vector" as const };
+      })
+      .filter((s) => s.score > 0);
+    scored.sort((a, b) => b.score - a.score);
+    if (scored.length > 0) return scored.slice(0, topK);
+  }
+
+  // 2. 静默降级：TF-IDF 关键词检索
+  const qTf = termFreq(tokenize(query));
   const N = rows.length;
   const dfMap = new Map<string, number>();
   for (const r of rows) {
@@ -127,13 +225,11 @@ export async function searchChunks(
       dfMap.set(term, (dfMap.get(term) ?? 0) + 1);
     }
   }
-  // IDF 权重函数
   const idf = (term: string): number => {
     const df = dfMap.get(term) ?? 0;
     return Math.log(N / (1 + df));
   };
 
-  // 查询向量加 IDF 权重
   const qWeighted = new Map<string, number>();
   for (const [term, freq] of qTf) {
     qWeighted.set(term, freq * idf(term));
@@ -141,12 +237,11 @@ export async function searchChunks(
 
   const scored = rows.map((r) => {
     const tf = new Map<string, number>(JSON.parse(r.keywords || "[]") as [string, number][]);
-    // 文档向量加 IDF 权重
     const dWeighted = new Map<string, number>();
     for (const [term, freq] of tf) {
       dWeighted.set(term, freq * idf(term));
     }
-    return { text: r.text, docPath: r.docPath, chunkIndex: r.chunkIndex, score: cosineSim(qWeighted, dWeighted) };
+    return { text: r.text, docPath: r.docPath, chunkIndex: r.chunkIndex, score: cosineSim(qWeighted, dWeighted), mode: "keyword" as const };
   });
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, topK).filter((s) => s.score > 0);

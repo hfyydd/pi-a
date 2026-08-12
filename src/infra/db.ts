@@ -183,6 +183,7 @@ export function initDb(): DatabaseSync {
       chunk_index INTEGER NOT NULL,
       text TEXT NOT NULL,
       keywords TEXT,
+      embedding TEXT,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_chunks_doc ON doc_chunks(doc_path);
@@ -230,6 +231,7 @@ export function initDb(): DatabaseSync {
   addColumn("automations", "valid_from", "INTEGER");
   addColumn("automations", "valid_until", "INTEGER");
   addColumn("automations", "push_to_wxmp", "INTEGER DEFAULT 0");
+  addColumn("doc_chunks", "embedding", "TEXT");
 
   applyHarnessMigrations(db);
 
