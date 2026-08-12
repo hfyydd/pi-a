@@ -19,6 +19,13 @@ export interface TriggerConfig {
 export interface ActionConfig {
   prompt?: string;      // action_type=prompt
   skill?: string;       // action_type=skill
+  webhookUrl?: string;  // webhook 通知 URL (Sprint 3 Task 5)
+}
+
+/** 列出所有启用的 file_watch 文件监听自动化 */
+export function listEnabledFileWatchAutomations(): Automation[] {
+  const db = getDb();
+  return (db.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger_type='file_watch'").all() as any[]).map(rowToAutomation);
 }
 
 export interface Automation {

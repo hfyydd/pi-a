@@ -5,7 +5,7 @@
 
 import {
   listEnabledCronAutomations, listEnabledIntervalAutomations, listEnabledOnceAutomations,
-  listDueAutomations, updateAutomation, createRun, finishRun, type Automation,
+  listDueAutomations, updateAutomation, createRun, finishRun, type Automation, type RunStatus,
 } from "./store.ts";
 import { createConversation, appendMessage, getMessages } from "../../session/node/store.ts";
 import { provider } from "../../../agent/provider.ts";
@@ -61,30 +61,77 @@ function isWithinValidity(a: Automation, now: number): boolean {
   return true;
 }
 
-/** 执行自动化并把对话落库（user 提示词 + assistant 回复），供手动触发与调度共用。
- *  正常聊天靠前端 SSE 连接把 assistant 消息写进 DB；自动化触发没有前端连接，
- *  所以这里由后端自行挂接消息持久化（provider.attachPersistence），确保「查看会话」跳过去是真实对话。 */
+/** 自动化完成后的通知送达机制 (Sprint 3 Task 5) */
+function notifyAutomationResult(a: Automation, status: RunStatus, summary: string | null): void {
+  // 1. Webhook 通知（10s 超时，失败仅记日志不阻塞）
+  if (a.actionConfig?.webhookUrl) {
+    const url = a.actionConfig.webhookUrl;
+    try {
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          automationId: a.id,
+          automationName: a.name,
+          status,
+          summary,
+          finishedAt: Date.now(),
+        }),
+        signal: AbortSignal.timeout(10000),
+      }).catch((err) => {
+        console.error(`[automation-webhook] Webhook 通知发送失败 (${url}):`, err.message);
+      });
+    } catch (e) {
+      console.error("[automation-webhook] Webhook 通知抛出异常:", e);
+    }
+  }
+
+  // 2. 微信推送通道
+  if (a.pushToWxmp) {
+    try {
+      fetch("http://127.0.0.1:18000/wxmp-push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: `[自动化运行完成] ${a.name}`,
+          summary: summary || "无执行摘要",
+          status,
+        }),
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {
+        // 静默降级
+      });
+    } catch {}
+  }
+}
+
+/** 执行自动化并把对话落库（user 提示词 + assistant 回复），供手动触发与调度共用。 */
 export async function runAutomationWithPersistence(a: Automation, convId: string, runId: string): Promise<void> {
   const prompt = a.actionType === "skill"
     ? `【执行技能】${a.actionConfig.skill || ""}`
     : (a.prompt || a.actionConfig.prompt || "");
-  if (!prompt) { finishRun(runId, "completed", "无提示词，跳过"); return; }
+  if (!prompt) {
+    finishRun(runId, "completed", "无提示词，跳过");
+    notifyAutomationResult(a, "completed", "无提示词，跳过");
+    return;
+  }
   // 落库用户提示词（与正常聊天 /api/prompt 一致）
   appendMessage(convId, "user", prompt);
   // 挂接消息持久化（assistant / 工具调用落库到 SQLite）
   const unsub = await provider.attachPersistence(convId);
   try {
     await provider.prompt(convId, prompt, { mode: "craft", permission: a.permission || "default" });
-    // agent 的 message_end 事件在 provider.prompt 的 promise resolve 之后才发出，
-    // 等一小段时间让其落库，再读摘要
     await new Promise((r) => setTimeout(r, 3000));
     const msgs = getMessages(convId);
     const last = msgs.filter((m) => m.role === "assistant").pop();
-    finishRun(runId, "completed", last?.content ? last.content.slice(0, 60) : "已触发执行");
+    const sum = last?.content ? last.content.slice(0, 60) : "已触发执行";
+    finishRun(runId, "completed", sum);
+    notifyAutomationResult(a, "completed", sum);
   } catch (e) {
-    finishRun(runId, "failed", (e as Error).message);
+    const errText = (e as Error).message;
+    finishRun(runId, "failed", errText);
+    notifyAutomationResult(a, "failed", errText);
   } finally {
-    // 退订要推迟：message_end 在 prompt promise resolve 之后才发，立即退订会漏掉落库
     setTimeout(() => { try { unsub(); } catch {} }, 20000);
   }
 }
@@ -114,6 +161,58 @@ export function initAutomationNextRun(a: Automation): void {
     if (nt) updateAutomation(a.id, { nextRun: nt.getTime() });
   }
 }
+
+// file_watch 防抖记录表（id -> timestamp）
+const watchTimer = new Map<string, number>();
+
+function matchGlobPattern(filename: string, pattern?: string): boolean {
+  if (!pattern || pattern === "*" || pattern === "*.*") return true;
+  const regexStr = "^" + pattern.replace(/\./g, "\\.").replace(/\*/g, ".*") + "$";
+  return new RegExp(regexStr, "i").test(filename);
+}
+
+/** 5s 轮询检测 file_watch 文件改动 */
+async function checkFileWatchAutomations(): Promise<void> {
+  const { listEnabledFileWatchAutomations } = await import("./store.ts");
+  const watchList = listEnabledFileWatchAutomations();
+  const now = Date.now();
+
+  for (const a of watchList) {
+    const watchPath = a.triggerConfig.path;
+    if (!watchPath) continue;
+
+    try {
+      const stat = await Deno.stat(watchPath).catch(() => null);
+      if (!stat) continue;
+
+      let latestMtime = stat.mtime ? stat.mtime.getTime() : 0;
+
+      if (stat.isDirectory) {
+        for await (const entry of Deno.readDir(watchPath)) {
+          if (entry.isFile && matchGlobPattern(entry.name, a.triggerConfig.pattern)) {
+            const entryStat = await Deno.stat(`${watchPath}/${entry.name}`).catch(() => null);
+            if (entryStat && entryStat.mtime) {
+              latestMtime = Math.max(latestMtime, entryStat.mtime.getTime());
+            }
+          }
+        }
+      }
+
+      const lastTrigger = watchTimer.get(a.id) || a.lastRun || 0;
+      // 防抖去重：最新修改时间晚于上次触发时间，且距离上次触发间隔超过 10 秒
+      if (latestMtime > lastTrigger && (now - lastTrigger > 10000)) {
+        console.log(`[file_watch] 检测到文件变更触发自动化: ${a.name} (路径: ${watchPath})`);
+        watchTimer.set(a.id, now);
+        updateAutomation(a.id, { lastRun: now });
+        await executeAutomation(a);
+      }
+    } catch (e) {
+      console.error(`[file_watch] 监听路径 ${watchPath} 异常:`, e);
+    }
+  }
+}
+
+let fileWatchTimer: ReturnType<typeof setInterval> | null = null;
 
 /** 启动调度器（应用启动时调用一次） */
 export function startScheduler(): void {
@@ -146,9 +245,16 @@ export function startScheduler(): void {
       }
     }
   }, 30000);
-  console.log("[scheduler] 自动化调度器已启动（30s 扫描）");
+
+  // 5s 轮询检测 file_watch
+  fileWatchTimer = setInterval(() => {
+    checkFileWatchAutomations().catch((e) => console.error("[file_watch] 错误:", e));
+  }, 5000);
+
+  console.log("[scheduler] 自动化调度器已启动（Cron 30s 扫描，FileWatch 5s 扫描）");
 }
 
 export function stopScheduler(): void {
   if (timer !== null) { clearInterval(timer); timer = null; }
+  if (fileWatchTimer !== null) { clearInterval(fileWatchTimer); fileWatchTimer = null; }
 }
