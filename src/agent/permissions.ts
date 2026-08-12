@@ -106,6 +106,9 @@ const READ_ONLY_TOOLS = new Set([
   "cursor_pos",
   "index_doc",
   "search_docs",
+  "git_status",
+  "git_diff",
+  "git_log",
 ]);
 
 /** 需要确认的写/修改工具 */
@@ -120,6 +123,7 @@ const WRITE_TOOLS = new Set([
   "edit_xlsx",
   "edit_docx_free",
   "edit_pptx",
+  "git_commit",
   "mouse_click",
   "mouse_move",
   "key_type",

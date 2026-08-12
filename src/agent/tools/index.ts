@@ -14,6 +14,7 @@ import { callSubagentTool } from "./subagent.ts";
 import { goalCompleteTool } from "./goal.ts";
 import { askUserQuestionTool } from "./ask.ts";
 import { connectCloudServiceTool } from "./connect_cloud_service.ts";
+import { gitStatusTool, gitDiffTool, gitLogTool, gitCommitTool } from "./git.ts";
 
 const HOME = Deno.env.get("HOME") || "/tmp";
 
@@ -25,11 +26,15 @@ export function setMcpTools(tools: AgentTool<any>[]): void {
   mcpTools = tools;
 }
 
-/** 全量工具（Craft 模式）：pi 原生 read/bash/edit/write + memory + 文档 + 联网 + MCP */
+/** 全量工具（Craft 模式）：pi 原生 read/bash/edit/write + memory + 文档 + 联网 + Git + MCP */
 export function getFullTools(): AgentTool<any>[] {
   const codingTools = createCodingTools(HOME); // pi 原生 read, bash, edit, write 工具
   return [
     ...codingTools,
+    gitStatusTool,
+    gitDiffTool,
+    gitLogTool,
+    gitCommitTool,
     callSubagentTool,
     goalCompleteTool,
     memoryRecallTool,
@@ -66,7 +71,18 @@ export function getFullTools(): AgentTool<any>[] {
 /** 只读工具（Plan 模式） */
 export function getReadOnlyTools(): AgentTool<any>[] {
   const ro = createReadOnlyTools(HOME);
-  return [...ro, memoryRecallTool, readDocTool, webFetchTool, webSearchTool, askUserQuestionTool, connectCloudServiceTool];
+  return [
+    ...ro,
+    gitStatusTool,
+    gitDiffTool,
+    gitLogTool,
+    memoryRecallTool,
+    readDocTool,
+    webFetchTool,
+    webSearchTool,
+    askUserQuestionTool,
+    connectCloudServiceTool
+  ];
 }
 
 /** 兼容旧接口 */
@@ -74,4 +90,10 @@ export function getTools(): AgentTool<any>[] {
   return getFullTools();
 }
 
-export { memoryRecallTool, memoryWriteTool, readDocTool, writeDocxTool, writeXlsxTool, writePptxTool, editDocxTool, editXlsxTool, editDocxFreeTool, editPptxTool, webFetchTool, webSearchTool, computerTool, screenshotTool, mouseClickTool, mouseMoveTool, keyTypeTool, appFocusTool, cursorPosTool, indexDocTool, searchDocsTool, callSubagentTool, askUserQuestionTool, connectCloudServiceTool };
+export {
+  memoryRecallTool, memoryWriteTool, readDocTool, writeDocxTool, writeXlsxTool, writePptxTool,
+  editDocxTool, editXlsxTool, editDocxFreeTool, editPptxTool, webFetchTool, webSearchTool,
+  computerTool, screenshotTool, mouseClickTool, mouseMoveTool, keyTypeTool, appFocusTool,
+  cursorPosTool, indexDocTool, searchDocsTool, callSubagentTool, askUserQuestionTool,
+  connectCloudServiceTool, gitStatusTool, gitDiffTool, gitLogTool, gitCommitTool,
+};
