@@ -129,6 +129,39 @@ ${userLines}
   }
 }
 
+/** 自动检测工作区及其父目录的 AGENTS.md 指令并注入 (Sprint 2 Task 4) */
+export function loadAgentsMdPrompt(workspaceDir?: string): string {
+  if (!workspaceDir) return "";
+  const repoRoot = Deno.cwd();
+  // 避开 pi-a 根目录下的 AGENTS.md (OMX 监督合约)
+  if (workspaceDir === repoRoot || workspaceDir === repoRoot + "/") {
+    return "";
+  }
+
+  try {
+    let curr = workspaceDir;
+    while (curr && curr !== "/" && curr !== repoRoot) {
+      for (const fname of ["AGENTS.md", "agents.md"]) {
+        const filePath = `${curr}/${fname}`;
+        try {
+          const stat = Deno.statSync(filePath);
+          if (stat.isFile) {
+            const text = Deno.readTextFileSync(filePath);
+            if (text.trim()) {
+              return `\n\n<project_instructions path="${filePath}">\n${text.trim()}\n</project_instructions>`;
+            }
+          }
+        } catch {}
+      }
+      const parent = curr.split("/").slice(0, -1).join("/");
+      if (!parent || parent === curr) break;
+      curr = parent;
+    }
+  } catch {}
+
+  return "";
+}
+
 export interface AgentHandle {
   agent: Agent;
   /** 推送事件给前端（由调用方注入） */
@@ -146,6 +179,7 @@ export function createPiAgent(
     modelProvider?: string;
     modelId?: string;
     systemPrompt?: string;
+    workspaceDir?: string;
     tools?: AgentTool<any>[];
   },
 ): AgentHandle {
@@ -170,11 +204,22 @@ export function createPiAgent(
   // 注入记忆（自动召回，不用 agent 主动调 memory_recall）
   const memoryPrompt = loadMemoryPrompt();
 
+  // 注入项目 AGENTS.md 指令
+  const agentsMdPrompt = loadAgentsMdPrompt(opts?.workspaceDir);
+
   // 注入用户在设置中自定义的 Agent 系统提示词
   const customUserPrompt = getSetting("agent_system_prompt", "");
   const customPromptSection = customUserPrompt ? `\n\n<user_custom_instructions>\n${customUserPrompt}\n</user_custom_instructions>` : "";
 
-  const fullSystemPrompt = (opts?.systemPrompt ?? SYSTEM_PROMPT) + customPromptSection + memoryPrompt + skillsPrompt;
+  const fullSystemPrompt = (opts?.systemPrompt ?? SYSTEM_PROMPT) + customPromptSection + agentsMdPrompt + memoryPrompt + skillsPrompt;
+
+  const WRITE_TOOLS = new Set([
+    "write", "edit", "write_file", "edit_file",
+    "write_docx", "write_xlsx", "write_pptx",
+    "edit_docx", "edit_xlsx", "edit_docx_free", "edit_pptx",
+    "bash"
+  ]);
+  const toolOldContentMap = new Map<string, { path: string; oldContent: string }>();
 
   const agent = new Agent({
     initialState: {
@@ -200,13 +245,54 @@ export function createPiAgent(
             try { await snapshotFile(f, sessionId); } catch {}
           }
         }
+
+        // Diff 数据追踪：仅对文件写入/编辑类工具在执行前记录旧内容
+        if (WRITE_TOOLS.has(ctx.toolCall.name)) {
+          let targetPath = (ctx.args as any)?.path || (ctx.args as any)?.filePath || (ctx.args as any)?.file;
+          if (targetPath && typeof targetPath === "string") {
+            // 统一为绝对路径：write/edit 等工具以 HOME 为 cwd（无工作空间时），避免快照/回滚路径错位
+            if (!targetPath.startsWith("/")) {
+              const baseDir = opts?.workspaceDir || Deno.env.get("HOME") || "";
+              targetPath = `${baseDir}/${targetPath}`;
+            }
+            // 写入/编辑前先拍快照（撤销功能依赖；bash 分支已在上方处理）
+            try { await snapshotFile(targetPath, sessionId); } catch {}
+            let oldContent = "";
+            try {
+              oldContent = await Deno.readTextFile(targetPath);
+            } catch {}
+            toolOldContentMap.set(ctx.toolCall.id, { path: targetPath, oldContent });
+          }
+        }
         return undefined;
       }
       return { block: true, reason: d.reason };
     },
-    // 审计钩子：afterToolCall（落 SQLite）
+    // 审计钩子：afterToolCall（落 SQLite + 仅当内容有真实变动时广播 Diff 事件）
     afterToolCall: async (ctx) => {
       await logToolCall(ctx.toolCall.name, ctx.args, ctx.isError);
+
+      const saved = toolOldContentMap.get(ctx.toolCall.id);
+      if (saved && saved.path) {
+        toolOldContentMap.delete(ctx.toolCall.id);
+        let newContent = "";
+        try {
+          newContent = await Deno.readTextFile(saved.path);
+        } catch {
+          newContent = (ctx.args as any)?.content || "";
+        }
+        // 仅当非报错且 oldContent !== newContent 时广播 diff 事件
+        if (!ctx.isError && saved.oldContent !== newContent) {
+          onEvent({
+            type: "diff",
+            toolCallId: ctx.toolCall.id,
+            path: saved.path,
+            toolName: ctx.toolCall.name,
+            oldContent: saved.oldContent,
+            newContent: newContent,
+          } as any);
+        }
+      }
     },
     toolExecution: "parallel",
   });

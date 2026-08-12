@@ -845,6 +845,134 @@ export async function handleApi(req: Request, path: string): Promise<Response> {
         return json({ error: (e as Error).message });
       }
     }
+    // GET /api/file-snapshots/after?timestamp= — 查询某时刻后产生的快照（撤销准备）
+    if (path === "/api/file-snapshots/after" && req.method === "GET") {
+      const url = new URL(req.url);
+      const ts = parseInt(url.searchParams.get("timestamp") || "0", 10);
+      const sessId = url.searchParams.get("sessionId") || undefined;
+      const { listSnapshotsAfter } = await import("./src/infra/file_snapshot.ts");
+      return json(listSnapshotsAfter(ts, sessId));
+    }
+    // POST /api/file-snapshots/revert-after — 批量回滚某时刻后的所有文件变更 (Undo 消息级撤销)
+    if (path === "/api/file-snapshots/revert-after" && req.method === "POST") {
+      const b = await req.json();
+      const ts = b.timestamp || 0;
+      const sessId = b.sessionId || undefined;
+      const { revertSnapshotsAfter } = await import("./src/infra/file_snapshot.ts");
+      try {
+        const result = await revertSnapshotsAfter(ts, sessId);
+        return json(result);
+      } catch (e) {
+        return json({ error: (e as Error).message });
+      }
+    }
+    // POST /api/steer — 运行中插话引导/打断 (Sprint 2 Task 3)
+    if (path === "/api/steer" && req.method === "POST") {
+      const b = await req.json();
+      if (!b.sessionId || !b.message) return json({ error: "缺少 sessionId 或 message" });
+      try {
+        await provider.steer(b.sessionId, b.message);
+        return json({ ok: true });
+      } catch (e) {
+        return json({ error: (e as Error).message });
+      }
+    }
+    // GET /api/agents-md — 读取工作区 AGENTS.md 指令内容 (Sprint 2 Task 4)
+    if (path === "/api/agents-md" && req.method === "GET") {
+      const wsId = new URL(req.url).searchParams.get("workspaceId");
+      let wsDir: string | null = null;
+      if (wsId) {
+        const ws = listWorkspaces().find((w: any) => w.id === wsId);
+        if (ws) wsDir = ws.dirPath;
+      }
+      const { loadAgentsMdPrompt } = await import("./src/agent/engine.ts");
+      const content = loadAgentsMdPrompt(wsDir || undefined);
+      return json({ content, workspaceDir: wsDir });
+    }
+    // GET/POST /api/deep-link — 深链 pi-a:// 协议触发通道 (Sprint 3 Task 3)
+    if ((path === "/api/deep-link" || path === "/api/deeplink") && (req.method === "GET" || req.method === "POST")) {
+      let rawUrl = new URL(req.url).searchParams.get("url") || "";
+      if (req.method === "POST") {
+        try {
+          const body = await req.json();
+          rawUrl = body.url || rawUrl;
+        } catch {}
+      }
+      let action = "new";
+      let id: string | undefined;
+      const clean = rawUrl.trim().replace(/^pi-a:\/\//i, "");
+      if (clean === "settings") {
+        action = "settings";
+      } else if (clean.startsWith("conv/")) {
+        action = "conv";
+        id = clean.split("/")[1];
+      }
+      const eventObj = { type: "deep_link" as any, action, id, rawUrl };
+      const conversations = listConversations();
+      if (conversations.length > 0) {
+        for (const c of conversations) {
+          provider.emitEvent(c.id, eventObj);
+        }
+      } else {
+        provider.emitEvent("default", eventObj);
+      }
+      return json({ ok: true, action, id, rawUrl });
+    }
+    // GET /api/check-update — 检查 GitHub Latest Release (Sprint 3 Task 4 & Sprint 4 Task 1)
+    if (path === "/api/check-update" && req.method === "GET") {
+      let currentVersion = "v0.0.1";
+      try {
+        const denoJsonText = Deno.readTextFileSync("deno.json");
+        const denoJson = JSON.parse(denoJsonText);
+        if (denoJson.version) currentVersion = `v${denoJson.version}`;
+      } catch {}
+      try {
+        const res = await fetch("https://api.github.com/repos/hfyydd/pi-a/releases/latest", {
+          headers: { "User-Agent": "pi-a-desktop" },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          return json({ hasUpdate: false, currentVersion, offline: true, error: `GitHub API HTTP ${res.status}` });
+        }
+        const data = await res.json();
+        const latestTag = data.tag_name || data.name || "";
+        const releaseNotes = data.body || "修复已知问题，提升性能与稳定度。";
+        const assets = (data.assets || []).map((a: any) => ({ name: a.name, downloadUrl: a.browser_download_url }));
+        const downloadUrl = assets[0]?.downloadUrl || data.html_url || "https://github.com/hfyydd/pi-a/releases";
+        const hasUpdate = !!latestTag && latestTag !== currentVersion;
+
+        return json({
+          hasUpdate,
+          currentVersion,
+          latestVersion: latestTag || currentVersion,
+          releaseNotes,
+          downloadUrl,
+          assets,
+        });
+      } catch (e) {
+        return json({ hasUpdate: false, currentVersion, offline: true, error: (e as Error).message });
+      }
+    }
+    // POST /api/download-update — 下载发布资产并打开
+    if (path === "/api/download-update" && req.method === "POST") {
+      const b = await req.json();
+      if (!b.downloadUrl) return json({ error: "缺少 downloadUrl" });
+      try {
+        const downloadsDir = `${Deno.env.get("HOME") || "/tmp"}/Downloads`;
+        const fileName = b.downloadUrl.split("/").pop() || "pi-a-update.dmg";
+        const savePath = `${downloadsDir}/${fileName}`;
+
+        const res = await fetch(b.downloadUrl, { signal: AbortSignal.timeout(30000) });
+        if (!res.ok) return json({ error: `下载失败 HTTP ${res.status}` });
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        await Deno.writeFile(savePath, bytes);
+
+        new Deno.Command("open", { args: [savePath] }).spawn();
+        return json({ ok: true, savePath });
+      } catch (e) {
+        return json({ error: (e as Error).message });
+      }
+    }
     // GET /api/artifacts/:id/versions — 列出版本历史
     if (path.startsWith("/api/artifacts/") && path.endsWith("/versions") && req.method === "GET") {
       const id = path.split("/")[3];
@@ -1126,17 +1254,18 @@ export async function handleApi(req: Request, path: string): Promise<Response> {
       return new Response(content, {
         headers: {
           "content-type": format === "json" ? "application/json" : "text/plain; charset=utf-8",
-          "content-disposition": `attachment; filename="${encodeURIComponent(filename)}.${ext}"`,
+          "content-disposition": `attachment; filename="${encodeURIComponent(filename)}.${ext}"; filename*=UTF-8''${encodeURIComponent(filename)}.${ext}`,
         },
       });
     }
-    // POST /api/conv/:id/fork { fromMessageId } — 从某条消息分叉出新会话
+    // POST /api/conv/:id/fork { fromMessageId / messageId } — 从某条消息分叉出新会话
     if (path.match(/^\/api\/conv\/[^/]+\/fork$/) && req.method === "POST") {
       const id = path.split("/")[3];
       const b = await req.json();
       const { forkConversation } = await import("./src/domains/session/node/store.ts");
       try {
-        const conv = forkConversation(id, b.fromMessageId);
+        const fromMsgId = b.fromMessageId || b.messageId;
+        const conv = forkConversation(id, fromMsgId);
         return json(conv);
       } catch (e) {
         return json({ error: (e as Error).message });

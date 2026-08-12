@@ -84,9 +84,15 @@ export class LocalPiProvider implements AgentProvider {
     if (!entry) {
       const listeners = new Set<(e: AgentEvent) => void>();
       
-      // 查询会话的模型配置 + 专家配置
+      // 查询会话的模型配置 + 专家配置 + 工作空间配置
       const db = getDb();
-      const conv = db.prepare("SELECT model_provider, model_id, expert_id FROM conversations WHERE id = ?").get(sessionId) as { model_provider: string; model_id: string; expert_id?: string } | undefined;
+      const conv = db.prepare("SELECT model_provider, model_id, expert_id, workspace_id FROM conversations WHERE id = ?").get(sessionId) as { model_provider: string; model_id: string; expert_id?: string; workspace_id?: string } | undefined;
+
+      let workspaceDir: string | undefined;
+      if (conv?.workspace_id) {
+        const ws = db.prepare("SELECT dir_path FROM workspaces WHERE id = ?").get(conv.workspace_id) as { dir_path: string } | undefined;
+        if (ws?.dir_path) workspaceDir = ws.dir_path;
+      }
 
       // 如果有专家，加载专家的 system prompt (支持网络置换 + 本地缓存)
       let expertPrompt: string | undefined;
@@ -110,6 +116,7 @@ export class LocalPiProvider implements AgentProvider {
         modelProvider: conv?.model_provider || "deepseek",
         modelId: conv?.model_id || "deepseek-v4-flash",
         systemPrompt: expertPrompt,
+        workspaceDir,
       });
       // 若会话有历史消息（fork 分支或旧会话续聊），重放进 agent state，避免"失忆"
       const history = getMessages(sessionId);
