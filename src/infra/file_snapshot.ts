@@ -22,8 +22,18 @@ export async function snapshotFile(path: string, sessionId?: string): Promise<Fi
   try {
     const stat = await Deno.stat(path);
     if (!stat.isFile) return null;
-  } catch {
-    return null; // 文件不存在，无需快照
+  } catch (e) {
+    // 文件不存在：记录墓碑快照（snapshot_path 为空），撤销时可删除新建文件
+    if (e instanceof Deno.errors.NotFound) {
+      const id = uuid();
+      const now = Date.now();
+      const db = getDb();
+      db.prepare(
+        "INSERT INTO file_snapshots (id, original_path, snapshot_path, session_id, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(id, path, "", sessionId ?? null, now);
+      return { id, originalPath: path, snapshotPath: "", sessionId: sessionId ?? null, createdAt: now };
+    }
+    return null;
   }
   await Deno.mkdir(SNAP_DIR, { recursive: true });
   const id = uuid();
@@ -63,7 +73,57 @@ export async function revertFileSnapshot(id: string): Promise<void> {
   const row = db.prepare("SELECT original_path, snapshot_path FROM file_snapshots WHERE id = ?").get(id) as
     { original_path: string; snapshot_path: string } | undefined;
   if (!row) throw new Error("快照不存在");
-  await Deno.copyFile(row.snapshot_path, row.original_path);
+  if (row.snapshot_path) {
+    await Deno.copyFile(row.snapshot_path, row.original_path);
+  } else {
+    // 墓碑快照：新建文件撤销 = 删除
+    try { await Deno.remove(row.original_path); } catch {}
+
+  }
+}
+
+/** 查询某时间戳之后产生的所有快照 */
+export function listSnapshotsAfter(timestamp: number, sessionId?: string): FileSnapshot[] {
+  const db = getDb();
+  if (sessionId) {
+    return db.prepare(
+      "SELECT id, original_path as originalPath, snapshot_path as snapshotPath, session_id as sessionId, created_at as createdAt FROM file_snapshots WHERE created_at > ? AND (session_id = ? OR session_id IS NULL) ORDER BY created_at DESC",
+    ).all(timestamp, sessionId) as unknown as FileSnapshot[];
+  }
+  return db.prepare(
+    "SELECT id, original_path as originalPath, snapshot_path as snapshotPath, session_id as sessionId, created_at as createdAt FROM file_snapshots WHERE created_at > ? ORDER BY created_at DESC",
+  ).all(timestamp) as unknown as FileSnapshot[];
+}
+
+/** 批量回滚某时间戳之后产生的所有快照 (撤销到此处) */
+export async function revertSnapshotsAfter(timestamp: number, sessionId?: string): Promise<{ revertedCount: number; files: string[] }> {
+  const snaps = listSnapshotsAfter(timestamp, sessionId);
+  const seenFiles = new Set<string>();
+  const revertedFiles: string[] = [];
+
+  // 按时间最接近 timestamp 的快照做还原（最早的后置快照包含了进入该时刻前的最旧版本）
+  // 按 created_at 升序排列
+  snaps.sort((a, b) => a.createdAt - b.createdAt);
+
+  for (const s of snaps) {
+    if (!seenFiles.has(s.originalPath)) {
+      seenFiles.add(s.originalPath);
+      try {
+        if (s.snapshotPath) {
+          await Deno.copyFile(s.snapshotPath, s.originalPath);
+        } else {
+          // 墓碑快照：新建文件撤销 = 删除
+          try { await Deno.remove(s.originalPath); } catch {}
+
+        }
+        revertedFiles.push(s.originalPath);
+      } catch (e) {
+        console.error(`[snapshot] 回滚文件 ${s.originalPath} 失败:`, e);
+      }
+    }
+  }
+
+  return { revertedCount: revertedFiles.length, files: revertedFiles };
 }
 
 /** 启发式检测 bash 命令中的文件写入目标（>、>>、tee、sed -i） */
