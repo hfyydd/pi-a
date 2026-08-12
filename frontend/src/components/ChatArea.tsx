@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store/useStore";
+import { SessionTabBar } from "./SessionTabBar";
 import "./ChatArea.css";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import ToolConfirmDialog from "./ToolConfirmDialog";
+import PlanCardWidget from "./PlanCardWidget";
 import { getRandomTip } from "../utils/loadingTips";
-import { ChevronDown, Briefcase, Code2, Palette, FileCode, Globe, Bot, MoreHorizontal, FileText, BarChart3, Mail, Layout, Shapes, Image, Check, X, Loader2, Copy, ThumbsUp, ThumbsDown, Volume2, Share2 } from "lucide-react";
+import { ChevronDown, Briefcase, Code2, Palette, FileCode, Globe, Bot, MoreHorizontal, FileText, BarChart3, Mail, Layout, Shapes, Image, Check, X, Loader2, Copy, ThumbsUp, ThumbsDown, Volume2, Share2, Download, GitFork, Package, RotateCcw } from "lucide-react";
 
 
 /** 工具卡片组件（对标 WorkBuddy：内联折叠式，支持点击展开查看详情） */
@@ -158,7 +160,7 @@ function formatTime(timestamp?: number): string {
 }
 
 export default function ChatArea() {
-  const { messages, busy, currentConvId, sidebarCollapsed, toggleSidebar, conversations } = useStore();
+  const { messages, busy, currentConvId, sidebarCollapsed, toggleSidebar, conversations, showArtifacts, setShowArtifacts, mode } = useStore();
   const scrollRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
 
@@ -166,6 +168,38 @@ export default function ChatArea() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [ratings, setRatings] = useState<Record<string, "up" | "down">>({});
   const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+
+  // 导出会话
+  const handleExport = (format: "md" | "txt" | "json") => {
+    if (!currentConvId) return;
+    const a = document.createElement("a");
+    a.href = `/api/conv/${encodeURIComponent(currentConvId)}/export?format=${format}`;
+    a.setAttribute("download", "");
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setExportOpen(false);
+  };
+
+  // 会话分叉
+  const handleFork = async (messageId: string) => {
+    if (!currentConvId) return;
+    try {
+      const res = await fetch(`/api/conv/${encodeURIComponent(currentConvId)}/fork`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fromMessageId: messageId, messageId }),
+      });
+      const data = await res.json();
+      if (data?.id) {
+        await useStore.getState().loadConversations();
+        await useStore.getState().openSessionTab(data.id);
+      }
+    } catch (e) {
+      console.error("[fork] error:", e);
+    }
+  };
 
   // 复制文字
   const handleCopy = (id: string, text: string) => {
@@ -200,7 +234,51 @@ export default function ChatArea() {
   // 分享功能
   const handleShare = (text: string) => {
     navigator.clipboard.writeText(text);
-    // 可选：静默提示或自定义反馈。这里复制文字后可以直接提示已复制
+  };
+
+  // 消息级撤销 (Sprint 2 Task 6)
+  const [undoDialog, setUndoDialog] = useState<{
+    timestamp: number;
+    files: string[];
+    open: boolean;
+  }>({ timestamp: 0, files: [], open: false });
+
+  const handleUndoToHere = async (timestamp: number) => {
+    try {
+      const url = `/api/file-snapshots/after?timestamp=${timestamp}&sessionId=${currentConvId || ""}`;
+      const res = await fetch(url);
+      const snaps: any[] = await res.json();
+      if (!snaps || snaps.length === 0) {
+        alert("此消息时间点之后未发生任何文件改动，无需撤销。");
+        return;
+      }
+      const uniqueFiles = Array.from(new Set(snaps.map((s) => s.originalPath)));
+      setUndoDialog({ timestamp, files: uniqueFiles, open: true });
+    } catch (e) {
+      console.error("[undo] 查询快照失败:", e);
+      alert("查询改前文件快照失败");
+    }
+  };
+
+  const confirmUndo = async () => {
+    if (!undoDialog.timestamp) return;
+    try {
+      const res = await fetch("/api/file-snapshots/revert-after", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timestamp: undoDialog.timestamp, sessionId: currentConvId || undefined }),
+      });
+      const data = await res.json();
+      if (data.error) {
+        alert(`撤销回滚失败: ${data.error}`);
+      } else {
+        alert(`✅ 撤销成功！已将 ${data.revertedCount || undoDialog.files.length} 个文件回滚至该时刻状态:\n${(data.files || undoDialog.files).join("\n")}`);
+      }
+    } catch (e) {
+      alert(`撤销异常: ${(e as Error).message}`);
+    } finally {
+      setUndoDialog({ timestamp: 0, files: [], open: false });
+    }
   };
 
   // 自动滚动（照 WorkBuddy useMessageScroll 模式）
@@ -231,7 +309,7 @@ export default function ChatArea() {
   return (
     <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
       {/* 顶栏 */}
-      <header className="chat-header">
+      <header className="chat-header" style={{ display: "flex", alignItems: "center", gap: 8, padding: "0 16px" }}>
         {sidebarCollapsed && (
           <button onClick={toggleSidebar} title="展开侧边栏"
             style={{ width: 28, height: 28, border: "none", background: "transparent", borderRadius: 6, color: "var(--text-3)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -241,7 +319,61 @@ export default function ChatArea() {
         <span style={{ fontSize: "13.5px", fontWeight: 550, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {conv?.title || "新对话"}
         </span>
+
+        {/* 导出对话菜单入口 (Task 1) */}
+        {currentConvId && (
+          <div style={{ position: "relative" }}>
+            <button
+              onClick={() => setExportOpen((v) => !v)}
+              title="导出对话 (MD / TXT / JSON)"
+              style={{
+                display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 8px",
+                border: "1px solid var(--border-soft)", borderRadius: 6, background: "transparent",
+                color: "var(--text-2)", fontSize: 12, cursor: "pointer"
+              }}
+            >
+              <Download size={13} />
+              <span>导出</span>
+            </button>
+            {exportOpen && (
+              <div style={{
+                position: "absolute", right: 0, top: "calc(100% + 6px)",
+                background: "var(--bg)", border: "1px solid var(--border-strong)",
+                borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.25)", padding: 4,
+                zIndex: 9999, minWidth: 140, display: "flex", flexDirection: "column", gap: 2
+              }}>
+                <button onClick={() => handleExport("md")} style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", border: "none", background: "transparent", borderRadius: 4, cursor: "pointer", fontSize: 12, color: "var(--text)" }}>
+                  <span>📝 Markdown (.md)</span>
+                </button>
+                <button onClick={() => handleExport("txt")} style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", border: "none", background: "transparent", borderRadius: 4, cursor: "pointer", fontSize: 12, color: "var(--text)" }}>
+                  <span>📄 纯文本 (.txt)</span>
+                </button>
+                <button onClick={() => handleExport("json")} style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", border: "none", background: "transparent", borderRadius: 4, cursor: "pointer", fontSize: 12, color: "var(--text)" }}>
+                  <span>📦 JSON 结构 (.json)</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ArtifactPanel 开合入口 (Task 4) */}
+        <button
+          onClick={() => setShowArtifacts(!showArtifacts)}
+          title="开合右侧工件面板 (⌘/Ctrl+Shift+A)"
+          style={{
+            display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 8px",
+            border: `1px solid ${showArtifacts ? "var(--accent)" : "var(--border-soft)"}`,
+            borderRadius: 6, background: showArtifacts ? "var(--accent-soft)" : "transparent",
+            color: showArtifacts ? "var(--accent)" : "var(--text-2)", fontSize: 12, cursor: "pointer"
+          }}
+        >
+          <Package size={13} />
+          <span>工件与变动</span>
+        </button>
       </header>
+
+      {/* 会话与工作空间标签页多栏卡片 */}
+      <SessionTabBar />
 
       {/* 消息流 */}
       <div ref={scrollRef} onScroll={handleScroll} style={{ flex: 1, overflowY: "auto", position: "relative" }}>
@@ -258,6 +390,9 @@ export default function ChatArea() {
                     </div>
                   </div>
                   <div className="message-action-row user-actions">
+                    <button className="action-btn" onClick={() => handleFork(msg.id)} title="从此消息分叉">
+                      <GitFork size={12} />
+                    </button>
                     <button className="action-btn" onClick={() => handleCopy(msg.id, msg.content)} title="复制内容">
                       {copiedId === msg.id ? <Check size={12} className="copied" /> : <Copy size={12} />}
                     </button>
@@ -268,6 +403,7 @@ export default function ChatArea() {
             }
             if (msg.role === "assistant") {
               const isStreaming = (msg as any)._streaming;
+              const isPlanOutput = mode === "plan" || (msg.content && (msg.content.includes("### 计划") || msg.content.includes("Step 1") || msg.content.includes("步骤 1")));
               return (
                 <div key={msg.id} className="chatMessageContainer assistantRow">
                   <div className="avatarWrapper">
@@ -277,8 +413,20 @@ export default function ChatArea() {
                     <div className="assistantMessageContent">
                       <AssistantContent content={msg.content} streaming={isStreaming} />
                     </div>
+
+                    {/* Plan 模式下的交互式计划卡片 (Sprint 2 Task 2) */}
+                    {isPlanOutput && !isStreaming && (
+                      <PlanCardWidget content={msg.content} />
+                    )}
+
                     {!isStreaming && (
                       <div className="message-action-row assistant-actions">
+                        <button className="action-btn" onClick={() => handleUndoToHere(msg.createdAt)} title="撤销到此处 (还原之后产生的所有改写快照)">
+                          <RotateCcw size={12} />
+                        </button>
+                        <button className="action-btn" onClick={() => handleFork(msg.id)} title="从此消息分叉">
+                          <GitFork size={12} />
+                        </button>
                         <button className="action-btn" onClick={() => handleCopy(msg.id, msg.content)} title="复制内容">
                           {copiedId === msg.id ? <Check size={12} className="copied" /> : <Copy size={12} />}
                         </button>
@@ -336,6 +484,40 @@ export default function ChatArea() {
           }}>
             <ChevronDown size={18} color="var(--text-2)" />
           </button>
+        )}
+        {/* 消息级撤销确认弹窗 (Sprint 2 Task 6) */}
+        {undoDialog.open && (
+          <div className="cmd-palette-backdrop" style={{ zIndex: 99999 }}>
+            <div className="cmd-palette-modal" style={{ padding: 20, maxWidth: 500 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <h3 style={{ margin: 0, fontSize: 15, color: "var(--text)", display: "flex", alignItems: "center", gap: 8 }}>
+                  <RotateCcw size={16} style={{ color: "var(--accent)" }} />
+                  <span>确认撤销到此消息时刻？</span>
+                </h3>
+                <button className="settings-eye-btn" onClick={() => setUndoDialog({ timestamp: 0, files: [], open: false })}>
+                  <X size={16} />
+                </button>
+              </div>
+              <p style={{ fontSize: 12.5, color: "var(--text-2)", marginBottom: 12, lineHeight: 1.4 }}>
+                这将会将此时间点（{new Date(undoDialog.timestamp).toLocaleTimeString()}）之后 Agent 执行的所有改写文件恢复回原始快照。将受影响的文件：
+              </p>
+              <div style={{ background: "var(--bg-sidebar)", border: "1px solid var(--border-soft)", borderRadius: 8, padding: "8px 12px", maxHeight: 150, overflowY: "auto", marginBottom: 16 }}>
+                {undoDialog.files.map((f, i) => (
+                  <div key={i} style={{ fontSize: 12, fontFamily: "monospace", color: "var(--text)", padding: "2px 0" }}>
+                    📄 {f}
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button className="settings-btn" onClick={() => setUndoDialog({ timestamp: 0, files: [], open: false })}>
+                  取消
+                </button>
+                <button className="settings-btn btn-primary" onClick={confirmUndo}>
+                  确认撤销回滚 ({undoDialog.files.length} 个文件)
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </div>
     </div>

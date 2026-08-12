@@ -27,6 +27,149 @@ const TABS: TabItem[] = [
   { id: "system", label: "常规与快捷键", icon: Settings },
 ];
 
+function AgentsMdViewerCard() {
+  const { composerWorkspaceId, currentConvId, conversations } = useStore();
+  const [content, setContent] = useState<string>("");
+  const [loading, setLoading] = useState(false);
+
+  const activeConv = conversations.find((c) => c.id === currentConvId);
+  const targetWsId = activeConv?.workspaceId || composerWorkspaceId;
+
+  const fetchAgentsMd = async () => {
+    setLoading(true);
+    try {
+      const url = targetWsId ? `/api/agents-md?workspaceId=${targetWsId}` : "/api/agents-md";
+      const res = await fetch(url);
+      const data = await res.json();
+      setContent(data.content || "");
+    } catch {
+      setContent("");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchAgentsMd();
+  }, [targetWsId]);
+
+  return (
+    <div className="settings-item-card col-layout" style={{ marginTop: 12 }}>
+      <div className="settings-item-meta" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <label className="settings-item-title">项目指令 (AGENTS.md / agents.md)</label>
+          <p className="settings-item-desc">自动检视当前工作空间绑定的项目指令，并自动注入系统提示词链中。</p>
+        </div>
+        <button className="settings-btn text-xs" onClick={fetchAgentsMd} disabled={loading}>
+          {loading ? "正在刷新..." : "刷新指令"}
+        </button>
+      </div>
+      <div style={{ marginTop: 10, background: "var(--bg)", border: "1px solid var(--border-soft)", borderRadius: 8, padding: 12, maxHeight: 180, overflowY: "auto" }}>
+        {content ? (
+          <pre style={{ margin: 0, fontSize: 12, fontFamily: "monospace", whiteSpace: "pre-wrap", color: "var(--text)" }}>{content}</pre>
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--text-3)", fontStyle: "italic" }}>
+            当前工作空间根路径或父级链下未检测到 AGENTS.md / agents.md 项目指令文件。
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AutoUpdateCard() {
+  const [checking, setChecking] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<any>(null);
+
+  const checkUpdate = async () => {
+    setChecking(true);
+    try {
+      const res = await fetch("/api/check-update");
+      const data = await res.json();
+      setUpdateInfo(data);
+    } catch {
+      setUpdateInfo({ hasUpdate: false, offline: true });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!updateInfo?.downloadUrl) return;
+    setDownloading(true);
+    try {
+      const res = await fetch("/api/download-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ downloadUrl: updateInfo.downloadUrl }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        alert(`✅ 安装包已成功下载至 ${data.savePath}，已为您用系统调起！`);
+      } else {
+        alert(`下载失败: ${data.error}`);
+      }
+    } catch (e) {
+      alert(`下载异常: ${(e as Error).message}`);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  useEffect(() => {
+    checkUpdate();
+  }, []);
+
+  return (
+    <div className="settings-item-card col-layout" style={{ marginTop: 12 }}>
+      <div className="settings-item-meta" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <label className="settings-item-title">软件版本与自动更新 (GitHub Release)</label>
+          <p className="settings-item-desc">
+            当前版本: <b>{updateInfo?.currentVersion || "v0.0.1"}</b> (Official Build)
+            {updateInfo?.latestVersion && ` • 最新版本: ${updateInfo.latestVersion}`}
+          </p>
+        </div>
+        <button className="settings-btn text-xs" onClick={checkUpdate} disabled={checking}>
+          {checking ? "正在检查..." : "检查更新"}
+        </button>
+      </div>
+
+      {updateInfo && (
+        <div style={{ marginTop: 10, background: "var(--bg)", border: "1px solid var(--border-soft)", borderRadius: 8, padding: 12 }}>
+          {updateInfo.hasUpdate ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--accent)" }}>
+                🚀 发现新版本 {updateInfo.latestVersion} 可供更新！
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-2)", whiteSpace: "pre-wrap", maxHeight: 100, overflowY: "auto" }}>
+                {updateInfo.releaseNotes}
+              </div>
+              <button
+                className="settings-btn btn-primary text-xs"
+                style={{ alignSelf: "flex-start", marginTop: 4 }}
+                onClick={handleDownload}
+                disabled={downloading}
+              >
+                {downloading ? "正在下载安装包..." : "下载新版本并调起安装 ↗"}
+              </button>
+            </div>
+          ) : updateInfo.offline ? (
+            <div style={{ fontSize: 12, color: "var(--text-3)", fontStyle: "italic" }}>
+              无法连接至 GitHub API (网络离线或受限)，当前继续保持现有版本正常运行。
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: "var(--green)" }}>
+              ✓ 当前已是最新版本 ({updateInfo.currentVersion || "v0.0.1"})，无需更新。
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function SettingsModal() {
   const {
     showSettings,
@@ -456,6 +599,9 @@ export default function SettingsModal() {
                 </div>
               </div>
 
+              {/* 自动更新面板 */}
+              <AutoUpdateCard />
+
               {/* 快捷键列表 */}
               <div className="security-card-box full-width" style={{ marginTop: 16 }}>
                 <h3 className="security-card-title" style={{ marginBottom: 8 }}>⌨️ 快捷键说明列表</h3>
@@ -581,6 +727,9 @@ export default function SettingsModal() {
                   </div>
                 </div>
               </div>
+
+              {/* 项目指令 AGENTS.md (Sprint 2 Task 4) */}
+              <AgentsMdViewerCard />
 
             </div>
           </div>

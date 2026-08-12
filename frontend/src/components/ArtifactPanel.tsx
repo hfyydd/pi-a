@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { useStore } from "../store/useStore";
 import GenerativeWidget from "./GenerativeWidget";
+import { DiffReviewWidget } from "./DiffReviewWidget";
 import "./ArtifactPanel.css";
 
 export default function ArtifactPanel() {
-  const { showArtifacts, setShowArtifacts, messages, memories, mode, permission, modelId, currentConvId, conversations } = useStore();
-  const [activeTab, setActiveTab] = useState<"artifacts" | "status" | "memories">("artifacts");
+  const { showArtifacts, setShowArtifacts, messages, memories, mode, permission, modelId, currentConvId, conversations, openSessionTab, fileDiffs } = useStore();
+  const [activeTab, setActiveTab] = useState<"artifacts" | "diff" | "status" | "memories">("artifacts");
 
   const subagentTasks = conversations.filter((c) => c.parentId === currentConvId);
 
@@ -44,6 +45,12 @@ export default function ArtifactPanel() {
             📦 工件 ({artifacts.length})
           </button>
           <button
+            className={`tab-btn ${activeTab === "diff" ? "active" : ""}`}
+            onClick={() => setActiveTab("diff")}
+          >
+            🔍 变动 ({fileDiffs.length})
+          </button>
+          <button
             className={`tab-btn ${activeTab === "status" ? "active" : ""}`}
             onClick={() => setActiveTab("status")}
           >
@@ -62,6 +69,7 @@ export default function ArtifactPanel() {
       </div>
 
       <div className="artifact-content">
+        {activeTab === "diff" && <DiffReviewWidget />}
         {activeTab === "artifacts" && (
           <div className="artifacts-list">
             {artifacts.length === 0 ? (
@@ -93,9 +101,11 @@ export default function ArtifactPanel() {
                       <button
                         className="artifact-open-btn"
                         onClick={() => {
-                          window.open(`file://${art.path}`);
+                          fetch(`/api/open?path=${encodeURIComponent(art.path)}`).catch(() => {
+                            window.open(`file://${art.path}`);
+                          });
                         }}
-                        title="打开文件"
+                        title="在系统应用中打开文件"
                       >
                         打开
                       </button>
@@ -148,15 +158,29 @@ export default function ArtifactPanel() {
                 <div style={{ fontSize: 11.5, color: "var(--text-3)", padding: "4px 0" }}>暂无后台子代理任务</div>
               ) : (
                 subagentTasks.map((st) => (
-                  <div key={st.id} className="status-item" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", width: "100%", fontSize: 12, fontWeight: 500 }}>
-                      <span>{st.title.replace("子任务: ", "")}</span>
-                      <span className={`val ${st.status === "running" ? "active" : ""}`}>
-                        {st.status === "running" ? "⏳ 运行中" : st.status === "done" ? "✅ 完成" : "❌ 失败"}
+                  <div key={st.id} className="status-item" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6, padding: "8px 0", borderBottom: "1px solid var(--border-soft)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", fontSize: 12, fontWeight: 500 }}>
+                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        {st.status === "running" && (
+                          <span style={{ display: "inline-block", width: 12, height: 12, border: "2px solid var(--accent)", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+                        )}
+                        <b>{st.title.replace("子任务: ", "")}</b>
+                      </span>
+                      <span className={`val ${st.status === "running" ? "active" : ""}`} style={{ fontSize: 11 }}>
+                        {st.status === "running" ? "⏳ 执行中" : st.status === "done" ? "✅ 完成" : "❌ 终止/失败"}
                       </span>
                     </div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-3)" }}>
-                      会话 ID: {st.id.slice(0, 8)} • {new Date(st.updatedAt).toLocaleTimeString()}
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", fontSize: 10.5, color: "var(--text-3)" }}>
+                      <span>更新时间: {new Date(st.updatedAt).toLocaleTimeString()}</span>
+                      <button
+                        style={{
+                          border: "1px solid var(--accent-border)", borderRadius: 4, background: "var(--accent-soft)",
+                          color: "var(--accent)", fontSize: 10.5, padding: "2px 6px", cursor: "pointer", fontWeight: 500
+                        }}
+                        onClick={() => openSessionTab(st.id)}
+                      >
+                        查看会话 ↗
+                      </button>
                     </div>
                   </div>
                 ))

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import "./SlideDeckWidget.css";
 
 export interface SlideItem {
@@ -15,53 +15,85 @@ interface SlideDeckWidgetProps {
 
 export default function SlideDeckWidget({
   title = "PPT 演示文稿预览",
-  slides = [
-    {
-      title: "产品框架与功能总览",
-      bullets: ["基于 Deno Desktop + pi 框架打造", "Word / Excel / PPT 本地文档自动化引擎", "极简 3 栏桌面与生成式 Widget 交互"],
-    },
-    {
-      title: "核心技术架构亮点",
-      bullets: ["in-process bindings 零 IPC 通道", "AgentHarness 自动 Token 上下文压缩", "SKILL.md 规范自动集成与格式化"],
-    },
-    {
-      title: "未来演进路线图",
-      bullets: ["P1 引入 OS 级 Computer Use 自动化", "P2 多 Agent 协同与工作区 Worktree 隔离", "增强图形与数据图表微渲染"],
-    },
-  ],
+  slides: defaultSlides,
   filePath,
 }: SlideDeckWidgetProps) {
   const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
+  const [loading, setLoading] = useState(!!filePath);
+  const [error, setError] = useState<string | null>(null);
+  const [realSlides, setRealSlides] = useState<SlideItem[] | null>(null);
 
-  const slide = slides[currentSlideIndex] ?? slides[0];
+  useEffect(() => {
+    if (!filePath) return;
+    setLoading(true);
+    setError(null);
+    fetch(`/api/preview?path=${encodeURIComponent(filePath)}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.error) {
+          setError(data.error);
+        } else if (data.text) {
+          // 结构化提炼 pptx text 内容为 slides
+          const rawText: string = data.text;
+          const blocks = rawText.split(/\n(?=Slide|\f|---|\n\n)/i).filter((b) => b.trim().length > 0);
+          const parsed: SlideItem[] = blocks.map((blk, idx) => {
+            const lines = blk.trim().split("\n").filter((l) => l.trim());
+            const slideTitle = lines[0]?.replace(/^(Slide\s*\d+:?|#+)\s*/i, "") || `Slide ${idx + 1}`;
+            const bullets = lines.slice(1).map((l) => l.replace(/^[-*•]\s*/, ""));
+            return {
+              title: slideTitle,
+              bullets: bullets.length > 0 ? bullets : [lines[0] || "幻灯片内容"],
+            };
+          });
+          setRealSlides(parsed.length > 0 ? parsed : [{ title: "幻灯片预览", bullets: [rawText] }]);
+        } else {
+          setError("未能在该演示文稿中提取到文字图层");
+        }
+      })
+      .catch((e) => setError(`预览加载失败: ${e.message}`))
+      .finally(() => setLoading(false));
+  }, [filePath]);
+
+  const handleOpen = () => {
+    if (!filePath) return;
+    fetch(`/api/open?path=${encodeURIComponent(filePath)}`).catch(() => {
+      window.open(`file://${filePath}`);
+    });
+  };
+
+  const displaySlides = realSlides || defaultSlides || [
+    { title: "幻灯片预览", bullets: ["暂无可展示卡片"] }
+  ];
+  const slide = displaySlides[currentSlideIndex] ?? displaySlides[0];
+  const filename = filePath ? filePath.split("/").pop() : title;
 
   return (
     <div className="slide-deck-widget">
       <div className="slide-deck-header">
         <div className="slide-deck-title">
           <span>🎨</span>
-          <span>{title}</span>
+          <span>{filename}</span>
         </div>
         <div className="slide-deck-controls">
           <button
-            disabled={currentSlideIndex === 0}
+            disabled={currentSlideIndex === 0 || loading || !!error}
             onClick={() => setCurrentSlideIndex((prev) => Math.max(0, prev - 1))}
             className="slide-nav-btn"
           >
             ◀ 上一页
           </button>
           <span className="slide-page-indicator">
-            {currentSlideIndex + 1} / {slides.length}
+            {currentSlideIndex + 1} / {displaySlides.length}
           </span>
           <button
-            disabled={currentSlideIndex === slides.length - 1}
-            onClick={() => setCurrentSlideIndex((prev) => Math.min(slides.length - 1, prev + 1))}
+            disabled={currentSlideIndex === displaySlides.length - 1 || loading || !!error}
+            onClick={() => setCurrentSlideIndex((prev) => Math.min(displaySlides.length - 1, prev + 1))}
             className="slide-nav-btn"
           >
             下一页 ▶
           </button>
           {filePath && (
-            <button className="slide-open-btn" onClick={() => window.open(`file://${filePath}`)}>
+            <button className="slide-open-btn" onClick={handleOpen}>
               ↗ 打开 PPT
             </button>
           )}
@@ -69,17 +101,34 @@ export default function SlideDeckWidget({
       </div>
 
       <div className="slide-card-container">
-        <div className="slide-card">
-          <div className="slide-card-header">
-            <span className="slide-number-badge">Slide {currentSlideIndex + 1}</span>
-            <div className="slide-title">{slide.title}</div>
+        {loading ? (
+          <div style={{ padding: "40px", textAlign: "center", color: "var(--text-3)", fontSize: 13 }}>
+            ⏳ 正在解析 PPT 幻灯片...
           </div>
-          <ul className="slide-bullets">
-            {slide.bullets.map((bullet, idx) => (
-              <li key={idx}>{bullet}</li>
-            ))}
-          </ul>
-        </div>
+        ) : error ? (
+          <div style={{ padding: "30px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+            <div style={{ fontSize: 24 }}>⚠️</div>
+            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>{error}</div>
+            <div style={{ fontSize: 11.5, color: "var(--text-3)" }}>无法预览该格式，你可以直接在本地应用中打开</div>
+            {filePath && (
+              <button className="slide-open-btn" onClick={handleOpen} style={{ marginTop: 6 }}>
+                ↗ 打开原文件
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="slide-card">
+            <div className="slide-card-header">
+              <span className="slide-number-badge">Slide {currentSlideIndex + 1}</span>
+              <div className="slide-title">{slide.title}</div>
+            </div>
+            <ul className="slide-bullets">
+              {slide.bullets.map((bullet, idx) => (
+                <li key={idx}>{bullet}</li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </div>
   );

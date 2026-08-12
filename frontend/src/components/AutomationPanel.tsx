@@ -9,6 +9,8 @@ import { useStore } from "../store/useStore";
 import { apiGet, apiPost } from "../api/client";
 import "./AutomationPanel.css";
 
+type TriggerType = "cron" | "file_watch";
+
 const TEMPLATES = [
   { id: "ai-news", icon: Newspaper, name: "每日 AI 新闻推送", desc: "关注当天 AI 领域的重要动态，侧重 AI coding 与具身智能。", prompt: "帮我整理今天 AI 领域的重要动态，重点关注 AI coding、具身智能和大模型进展。用中文输出 3-5 条要点，每条包含标题、摘要和来源。", cron: "0 9 * * *" },
   { id: "english", icon: BookOpen, name: "每日 5 个英语单词", desc: "每天推荐 5 个高频实用英语单词，包含词义、音标、例句。", prompt: "推荐 5 个高频实用英语单词，包含词义、音标、例句和记忆技巧。用表格形式输出。", cron: "0 9 * * *" },
@@ -287,6 +289,10 @@ interface AutomationDrawerProps {
 
 function AutomationDrawer({ prefill, workspaces, onClose, onSaved }: AutomationDrawerProps) {
   const [name, setName] = useState(prefill.name || "");
+  const [triggerType, setTriggerType] = useState<TriggerType>("cron");
+  const [watchPath, setWatchPath] = useState("");
+  const [watchPattern, setWatchPattern] = useState("*");
+  const [webhookUrl, setWebhookUrl] = useState("");
   const [prompt, setPrompt] = useState(prefill.prompt || "");
   const [workspaceId, setWorkspaceId] = useState("");
   const [connector, setConnector] = useState("");
@@ -317,29 +323,37 @@ function AutomationDrawer({ prefill, workspaces, onClose, onSaved }: AutomationD
     if (toolMode === "skill" && !skill) return alert("请选择技能");
     if (toolMode !== "skill" && !prompt.trim()) return alert("请输入提示词");
 
-    let triggerConfig: { cron?: string; intervalMinutes?: number; onceAt?: number } = {};
-    if (scheduleType === "cron") {
-      if (!cron.trim()) return alert("请输入 Cron 表达式");
-      triggerConfig = { cron: cron.trim() };
-    } else if (scheduleType === "interval") {
-      let minutes = interval;
-      if (intervalUnit === "hours") minutes *= 60;
-      if (!minutes || minutes < 5) return alert("间隔至少 5 分钟");
-      triggerConfig = { intervalMinutes: minutes };
-    } else if (scheduleType === "once") {
-      if (!onceAt) return alert("请选择执行时间");
-      const ts = new Date(onceAt).getTime();
-      if (ts <= Date.now()) return alert("执行时间必须晚于当前时间");
-      triggerConfig = { onceAt: ts };
+    let triggerConfig: any = {};
+    if (triggerType === "file_watch") {
+      if (!watchPath.trim()) return alert("请输入要监听的文件或目录路径");
+      triggerConfig = { path: watchPath.trim(), pattern: watchPattern.trim() || "*" };
+    } else {
+      if (scheduleType === "cron") {
+        if (!cron.trim()) return alert("请输入 Cron 表达式");
+        triggerConfig = { cron: cron.trim() };
+      } else if (scheduleType === "interval") {
+        let minutes = interval;
+        if (intervalUnit === "hours") minutes *= 60;
+        if (!minutes || minutes < 5) return alert("间隔至少 5 分钟");
+        triggerConfig = { intervalMinutes: minutes };
+      } else if (scheduleType === "once") {
+        if (!onceAt) return alert("请选择执行时间");
+        const ts = new Date(onceAt).getTime();
+        if (ts <= Date.now()) return alert("执行时间必须晚于当前时间");
+        triggerConfig = { onceAt: ts };
+      }
     }
 
     const actionType: ActionType = toolMode === "skill" ? "skill" : "prompt";
-    const actionConfig = toolMode === "skill" ? { skill } : {};
+    const actionConfig: any = {
+      ...(toolMode === "skill" ? { skill } : {}),
+      ...(webhookUrl.trim() ? { webhookUrl: webhookUrl.trim() } : {}),
+    };
 
     const payload = {
       name: name.trim(),
       workspaceId: workspaceId || null,
-      triggerType: "cron",
+      triggerType,
       triggerConfig,
       actionType,
       actionConfig,
@@ -347,7 +361,7 @@ function AutomationDrawer({ prefill, workspaces, onClose, onSaved }: AutomationD
       expertId: toolMode === "expert" ? expertId || null : null,
       permission: toolMode === "permission" ? permission : "default",
       connector: connector || null,
-      scheduleType,
+      scheduleType: triggerType === "file_watch" ? "cron" : scheduleType,
       validFrom: validFrom ? new Date(validFrom).getTime() : null,
       validUntil: validUntil ? new Date(validUntil).getTime() + 24 * 60 * 60 * 1000 - 1 : null,
       pushToWxmp,
@@ -414,34 +428,66 @@ function AutomationDrawer({ prefill, workspaces, onClose, onSaved }: AutomationD
               {connectors.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
           </Field>
-          <Field label="执行频率">
-            <div className="auto-schedule-tabs">
-              <button className={scheduleType === "cron" ? "active" : ""} onClick={() => setScheduleType("cron")}>周期</button>
-              <button className={scheduleType === "interval" ? "active" : ""} onClick={() => setScheduleType("interval")}>按间隔</button>
-              <button className={scheduleType === "once" ? "active" : ""} onClick={() => setScheduleType("once")}>单次</button>
+          <Field label="触发模式 (Trigger Mode)">
+            <div className="auto-schedule-tabs" style={{ marginBottom: 8 }}>
+              <button className={triggerType === "cron" ? "active" : ""} onClick={() => setTriggerType("cron")}>⏰ 定时 / 周期计划</button>
+              <button className={triggerType === "file_watch" ? "active" : ""} onClick={() => setTriggerType("file_watch")}>👀 文件改动监听 (FileWatch)</button>
             </div>
-            {scheduleType === "cron" && (
+
+            {triggerType === "file_watch" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <input
+                  className="auto-input"
+                  value={watchPath}
+                  onChange={(e) => setWatchPath(e.target.value)}
+                  placeholder="监听目录或文件绝对路径 (如: /Users/.../src)"
+                />
+                <input
+                  className="auto-input mono"
+                  value={watchPattern}
+                  onChange={(e) => setWatchPattern(e.target.value)}
+                  placeholder="文件名 Glob 过滤模式 (如: *.ts, *.md, 默认 *)"
+                />
+              </div>
+            ) : (
               <>
-                <div className="auto-cron-chips">
-                  {CRON_PRESETS.map((p) => (
-                    <button key={p.label} className={cron === p.cron && p.cron !== "custom" ? "active" : ""} onClick={() => p.cron !== "custom" && setCron(p.cron)}>{p.label}</button>
-                  ))}
+                <div className="auto-schedule-tabs">
+                  <button className={scheduleType === "cron" ? "active" : ""} onClick={() => setScheduleType("cron")}>周期</button>
+                  <button className={scheduleType === "interval" ? "active" : ""} onClick={() => setScheduleType("interval")}>按间隔</button>
+                  <button className={scheduleType === "once" ? "active" : ""} onClick={() => setScheduleType("once")}>单次</button>
                 </div>
-                <input className="auto-input mono" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="分 时 日 月 周" />
+                {scheduleType === "cron" && (
+                  <>
+                    <div className="auto-cron-chips">
+                      {CRON_PRESETS.map((p) => (
+                        <button key={p.label} className={cron === p.cron && p.cron !== "custom" ? "active" : ""} onClick={() => p.cron !== "custom" && setCron(p.cron)}>{p.label}</button>
+                      ))}
+                    </div>
+                    <input className="auto-input mono" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="分 时 日 月 周" />
+                  </>
+                )}
+                {scheduleType === "interval" && (
+                  <div className="auto-interval-row">
+                    <input className="auto-input" type="number" min={5} value={interval} onChange={(e) => setInterval(parseInt(e.target.value, 10))} />
+                    <select className="auto-select" value={intervalUnit} onChange={(e) => setIntervalUnit(e.target.value as any)}>
+                      <option value="minutes">分钟</option>
+                      <option value="hours">小时</option>
+                    </select>
+                  </div>
+                )}
+                {scheduleType === "once" && (
+                  <input className="auto-input" type="datetime-local" value={onceAt} onChange={(e) => setOnceAt(e.target.value)} />
+                )}
               </>
             )}
-            {scheduleType === "interval" && (
-              <div className="auto-interval-row">
-                <input className="auto-input" type="number" min={5} value={interval} onChange={(e) => setInterval(parseInt(e.target.value, 10))} />
-                <select className="auto-select" value={intervalUnit} onChange={(e) => setIntervalUnit(e.target.value as any)}>
-                  <option value="minutes">分钟</option>
-                  <option value="hours">小时</option>
-                </select>
-              </div>
-            )}
-            {scheduleType === "once" && (
-              <input className="auto-input" type="datetime-local" value={onceAt} onChange={(e) => setOnceAt(e.target.value)} />
-            )}
+          </Field>
+          <Field label="Webhook 通知 URL (可选，运行完成发送 POST JSON 结果)">
+            <input
+              className="auto-input"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="https://your-server.com/api/webhook"
+            />
           </Field>
           <Field label="生效日期范围（可选，留空表示始终生效）">
             <div className="auto-date-row">

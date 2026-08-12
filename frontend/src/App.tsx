@@ -29,12 +29,25 @@ export default function App() {
     checkHash();
     window.addEventListener("hashchange", checkHash);
 
-    // 加载全局设置
+    // 快捷键 ⌘/Ctrl + Shift + A 切换 ArtifactPanel
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        useStore.setState((s) => ({ showArtifacts: !s.showArtifacts }));
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    // 加载全局设置与记忆
     loadSettings();
+    useStore.getState().loadMemories?.();
     // 先加载工作空间（确定 currentWorkspaceId），再加载该空间下的对话
     loadWorkspaces().then(() => loadConversations());
 
-    return () => window.removeEventListener("hashchange", checkHash);
+    return () => {
+      window.removeEventListener("hashchange", checkHash);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   if (isFloat) {

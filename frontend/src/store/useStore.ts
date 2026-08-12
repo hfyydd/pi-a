@@ -59,13 +59,32 @@ export interface PendingAsk {
   questions: AskQuestion[];
 }
 
+export interface FileDiffItem {
+  id: string;
+  path: string;
+  toolName?: string;
+  oldContent: string;
+  newContent: string;
+  createdAt: number;
+}
+
 interface AppState {
-  // 侧边栏
+  // 侧边栏与多 Session 标签页
   sidebarCollapsed: boolean;
   activeCategory: string;
   conversations: Conversation[];
   currentConvId: string | null;
+  openSessionIds: string[];
   searchQuery: string;
+
+  // 变动对比 Diff 画布
+  fileDiffs: FileDiffItem[];
+  activeDiffId: string | null;
+  addFileDiff: (diff: Omit<FileDiffItem, "id" | "createdAt">) => void;
+  setActiveDiffId: (id: string | null) => void;
+
+  openSessionTab: (id: string) => Promise<void>;
+  closeSessionTab: (id: string) => void;
 
   // 工作空间
   workspaces: Workspace[];
@@ -96,6 +115,8 @@ interface AppState {
   showSettings: boolean;
   showArtifacts: boolean;
   showWorkspaceManager: boolean;
+  isMaxMode: boolean;
+  setMaxMode: (v: boolean) => void;
   _pendingDirPath: { name: string; path: string } | null;  // 「打开本地文件夹」传给 modal 的临时状态
 
   // 全局设置状态与动作
@@ -213,11 +234,50 @@ export const useStore = create<AppState>((set, get) => ({
   activeCategory: "assistant",
   conversations: [],
   currentConvId: null,
+  openSessionIds: [],
   searchQuery: "",
   workspaces: [],
   composerWorkspaceId: null,
   messages: [],
   busy: false,
+
+  // Diff 源码与文档变动画布
+  fileDiffs: [],
+  activeDiffId: null,
+  addFileDiff: (diff) => {
+    const newItem: FileDiffItem = {
+      ...diff,
+      id: "diff_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      createdAt: Date.now(),
+    };
+    set((state) => ({
+      fileDiffs: [newItem, ...state.fileDiffs],
+      activeDiffId: newItem.id,
+      showArtifacts: true,
+    }));
+  },
+  setActiveDiffId: (id) => set({ activeDiffId: id }),
+
+  openSessionTab: async (id) => {
+    const { openSessionIds } = get();
+    if (!openSessionIds.includes(id)) {
+      set({ openSessionIds: [...openSessionIds, id] });
+    }
+    await get().selectConversation(id);
+  },
+
+  closeSessionTab: (id) => {
+    const { openSessionIds, currentConvId } = get();
+    const nextTabs = openSessionIds.filter((tabId) => tabId !== id);
+    set({ openSessionIds: nextTabs });
+    if (currentConvId === id) {
+      if (nextTabs.length > 0) {
+        get().selectConversation(nextTabs[nextTabs.length - 1]);
+      } else {
+        get().resetToWelcome();
+      }
+    }
+  },
   mode: "craft",
   permission: "full",
   theme: "light",
@@ -427,8 +487,10 @@ export const useStore = create<AppState>((set, get) => ({
   selectConversation: async (id) => {
     // 关闭旧 SSE
     if (sseSource) { sseSource.close(); sseSource = null; }
-    // 选择会话即强制回到聊天视图（退出自动化/专家等独立面板）
-    set({ currentConvId: id, messages: [], activeCategory: "assistant" });
+    // 选择会话即强制回到聊天视图（退出自动化/专家等独立面板），并同步 openSessionIds 标签页
+    const { openSessionIds } = get();
+    const nextTabs = openSessionIds.includes(id) ? openSessionIds : [...openSessionIds, id];
+    set({ currentConvId: id, openSessionIds: nextTabs, messages: [], activeCategory: "assistant" });
     // 确保该会话出现在侧边栏列表中（自动化等后台创建的会话需在选入时补进列表）
     const { conversations } = get();
     if (!conversations.find((c) => c.id === id)) {
@@ -518,6 +580,8 @@ export const useStore = create<AppState>((set, get) => ({
   setShowSettings: (v) => set({ showSettings: v }),
   setShowArtifacts: (v) => set({ showArtifacts: v }),
   setShowWorkspaceManager: (v) => set({ showWorkspaceManager: v }),
+  isMaxMode: true,
+  setMaxMode: (v) => set({ isMaxMode: v }),
   setComposerWorkspaceId: (id) => set({ composerWorkspaceId: id }),
 
   // ===== 工作空间 =====
@@ -656,5 +720,20 @@ function handleEvent(ev: any, set: any, get: any) {
         questions: ev.questions,
       },
     });
+  } else if (ev.type === "diff") {
+    get().addFileDiff({
+      path: ev.path,
+      toolName: ev.toolName,
+      oldContent: ev.oldContent || "",
+      newContent: ev.newContent || "",
+    });
+  } else if (ev.type === "deep_link") {
+    if (ev.action === "settings") {
+      set({ showSettings: true });
+    } else if (ev.action === "new") {
+      get().resetToWelcome();
+    } else if (ev.action === "conv" && ev.id) {
+      get().openSessionTab(ev.id);
+    }
   }
 }

@@ -3,7 +3,7 @@ import { useStore } from "../store/useStore";
 import {
   Search, Plus, Settings, PanelLeft, Sun, Moon,
   Trash2, MoreHorizontal, FolderInput, SlidersHorizontal,
-  ChevronDown, ChevronRight, X, RotateCcw, Check, Sparkles, Cog,
+  ChevronDown, ChevronRight, X, RotateCcw, Check, Sparkles, Cog, Download,
 } from "lucide-react";
 import "./Sidebar.css";
 import { WorkspaceIcon } from "./WorkspaceIcon";
@@ -127,7 +127,27 @@ function ConvItem({
           </button>
           {menuOpen && (
             <div className="conv-move-menu" onClick={(e) => e.stopPropagation()}>
-              <div className="conv-move-label"><FolderInput size={12} /> {t("move_to_space")}</div>
+              <div className="conv-move-label"><Download size={12} /> 导出会话</div>
+              <button className="conv-move-item" onClick={() => {
+                window.open(`/api/conv/${encodeURIComponent(c.id)}/export?format=md`);
+                setMenuOpen(false);
+              }}>
+                <span>📝</span> Markdown (.md)
+              </button>
+              <button className="conv-move-item" onClick={() => {
+                window.open(`/api/conv/${encodeURIComponent(c.id)}/export?format=txt`);
+                setMenuOpen(false);
+              }}>
+                <span>📄</span> 纯文本 (.txt)
+              </button>
+              <button className="conv-move-item" onClick={() => {
+                window.open(`/api/conv/${encodeURIComponent(c.id)}/export?format=json`);
+                setMenuOpen(false);
+              }}>
+                <span>📦</span> JSON (.json)
+              </button>
+
+              <div className="conv-move-label" style={{ marginTop: 6 }}><FolderInput size={12} /> {t("move_to_space")}</div>
               {workspaces.length === 0 && (
                 <div style={{ padding: "4px 7px", fontSize: 11.5, color: "var(--text-3)" }}>{t("no_space_available")}</div>
               )}

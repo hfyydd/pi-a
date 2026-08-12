@@ -204,13 +204,72 @@ function getActiveOptionKey(permission: PermLevel): string {
 
 export default function Composer() {
   const { sendMessage, abortGeneration, busy, mode, setMode, permission, setPermission,
-          currentConvId, conversations,
+          currentConvId, conversations, openSessionTab,
           workspaces, composerWorkspaceId, setComposerWorkspaceId,
           setShowWorkspaceManager } = useStore();
   const [text, setText] = useState("");
   const [activeSkillTag, setActiveSkillTag] = useState<ActiveSkillTag | null>(null);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const recognitionRef = useRef<any>(null);
+
+  const handleAttachmentClick = () => {
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const names = Array.from(files).map((f) => `@${f.name}`).join(" ");
+    setText((prev) => (prev ? `${prev} ${names}` : names));
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handleMicClick = () => {
+    if (isRecording) {
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop(); } catch {}
+      }
+      setIsRecording(false);
+      return;
+    }
+
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert("当前浏览器环境暂未开启 SpeechRecognition 语音接口，你可以用键盘直接键入");
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = "zh-CN";
+      recognition.interimResults = true;
+      recognition.continuous = false;
+
+      recognition.onstart = () => setIsRecording(true);
+      recognition.onend = () => setIsRecording(false);
+      recognition.onerror = () => setIsRecording(false);
+      recognition.onresult = (event: any) => {
+        const transcript = Array.from(event.results)
+          .map((result: any) => result[0].transcript)
+          .join("");
+        if (transcript) {
+          setText((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch (e) {
+      console.error("[mic] error:", e);
+      setIsRecording(false);
+    }
+  };
 
   const runningSubAgent = conversations.find(
     c => c.parentId === currentConvId && c.status === "running"
@@ -238,9 +297,26 @@ export default function Composer() {
     }
   }, [text]);
 
-  const handleSend = () => {
-    if (busy) { abortGeneration(); return; }
+  const handleSend = async () => {
     const t = text.trim();
+    if (busy) {
+      if (t && currentConvId) {
+        setText("");
+        try {
+          await fetch("/api/steer", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: currentConvId, message: t }),
+          });
+        } catch (e) {
+          console.error("[steer] 插话异常:", e);
+        }
+      } else {
+        abortGeneration();
+      }
+      return;
+    }
+
     if (!t && !activeSkillTag) return;
     const fullMessage = activeSkillTag
       ? `${activeSkillTag.cmd} ${t}`
@@ -399,16 +475,18 @@ export default function Composer() {
           )}
 
           {runningSubAgent && (
-            <div style={{
-              display: "flex", alignItems: "center", gap: 6,
-              padding: "8px 16px", background: "var(--bg-sidebar)",
-              borderBottom: "1px solid var(--border)",
-              fontSize: 12, color: "var(--text-2)",
-            }}>
-              <Sparkles size={13} style={{ color: "var(--accent)" }} />
-              <span>正在调用子智能体：</span>
-              <strong style={{ color: "var(--text)", fontWeight: 600 }}>{runningSubAgent.title.replace("子任务: ", "")}</strong>
-              <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-3)" }}>处理中...</span>
+            <div
+              onClick={() => openSessionTab(runningSubAgent.id)}
+              style={{
+                display: "flex", alignItems: "center", gap: 8,
+                padding: "8px 16px", background: "var(--accent-soft)",
+                borderBottom: "1px solid var(--accent-border)",
+                fontSize: 12, color: "var(--accent)", cursor: "pointer",
+              }}
+            >
+              <Sparkles size={14} style={{ color: "var(--accent)" }} />
+              <span>⚡ 后台子代理任务执行中: <b>{runningSubAgent.title.replace("子任务: ", "")}</b></span>
+              <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 500, textDecoration: "underline" }}>点击切换到该会话 ↗</span>
             </div>
           )}
           <textarea
@@ -451,7 +529,7 @@ export default function Composer() {
               }
               if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSend(); }
             }}
-            placeholder={busy ? "Pi-a 思考中…" : "今天帮你做些什么？@ 引用对话文件，/ 调用技能与指令"}
+            placeholder={busy ? "⚡ 当前 Agent 正在生成中，键入文字点按发送或 Enter 可进行插话打断/引导..." : "今天帮你做些什么？@ 引用对话文件，/ 调用技能与指令"}
             rows={1}
             style={{
               width: "100%", border: "none", outline: "none", background: "transparent",
@@ -462,11 +540,24 @@ export default function Composer() {
           {/* ── 工具栏 ── */}
           <div style={{ display: "flex", alignItems: "center", gap: 4, padding: "6px 8px 6px 10px" }}>
 
+            {/* 隐藏的文件选择器 */}
+            <input
+              type="file"
+              ref={fileInputRef}
+              style={{ display: "none" }}
+              onChange={handleFileChange}
+              multiple
+            />
             {/* + 按钮 */}
-            <button title="附件" style={{
-              width: 30, height: 30, border: "none", borderRadius: 7, background: "transparent",
-              color: "var(--text-2)", display: "flex", alignItems: "center", justifyContent: "center",
-            }}>
+            <button
+              title="添加附件 / 引用本地文件"
+              onClick={handleAttachmentClick}
+              style={{
+                width: 30, height: 30, border: "none", borderRadius: 7, background: "transparent",
+                color: "var(--text-2)", display: "flex", alignItems: "center", justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
               <Plus size={16} />
             </button>
 
@@ -545,23 +636,43 @@ export default function Composer() {
             <ModelPicker />
 
             {/* 麦克风 */}
-            <button title="语音输入" style={{
-              width: 30, height: 30, border: "none", borderRadius: 7, background: "transparent",
-              color: "var(--text-2)", display: "flex", alignItems: "center", justifyContent: "center",
-            }}>
+            <button
+              title={isRecording ? "正在语音识别 (点击停止)" : "语音输入"}
+              onClick={handleMicClick}
+              style={{
+                width: 30, height: 30, border: "none", borderRadius: 7,
+                background: isRecording ? "rgba(239, 68, 68, 0.15)" : "transparent",
+                color: isRecording ? "#ef4444" : "var(--text-2)",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
             </button>
 
-            {/* 发送/停止按钮 */}
+            {/* 发送/插话/停止按钮 */}
             <button onClick={handleSend} disabled={!busy && !text.trim()}
+              title={busy ? (text.trim() ? "发送插话指令打断并引导" : "停止生成") : "发送消息"}
               style={{
-                width: 38, height: 38, flexShrink: 0, border: "none", borderRadius: 11,
-                background: busy ? "var(--text)" : "var(--accent)", color: "#fff",
-                display: "flex", alignItems: "center", justifyContent: "center",
+                width: busy && text.trim() ? "auto" : 38,
+                height: 38,
+                padding: busy && text.trim() ? "0 12px" : 0,
+                flexShrink: 0, border: "none", borderRadius: 11,
+                background: busy ? (text.trim() ? "var(--accent)" : "var(--text)") : "var(--accent)", color: "#fff",
+                display: "flex", alignItems: "center", justifyContent: "center", gap: 4,
+                fontSize: 12, fontWeight: 600,
                 opacity: !busy && !text.trim() ? 0.5 : 1,
+                cursor: !busy && !text.trim() ? "not-allowed" : "pointer",
               }}>
               {busy ? (
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                text.trim() ? (
+                  <>
+                    <Zap size={13} />
+                    <span>插话</span>
+                  </>
+                ) : (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                )
               ) : (
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
               )}
@@ -717,7 +828,7 @@ function CheckMark() {
 /* ===== 模型选择器（对齐 WorkBuddy / Pi-a 动态模型）===== */
 
 function ModelPicker() {
-  const { modelId, modelProvider, settings, apiKeys, setShowSettings } = useStore();
+  const { modelId, modelProvider, settings, apiKeys, setShowSettings, isMaxMode, setMaxMode, setPermission } = useStore();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -797,10 +908,18 @@ function ModelPicker() {
         <div className="model-picker-dropdown">
           {/* Max 模式 */}
           <div className="model-picker-header">
-            <Zap size={13} className="model-picker-header-icon" />
+            <Zap size={13} className="model-picker-header-icon" style={{ color: isMaxMode ? "var(--amber)" : "var(--text-3)" }} />
             <span className="model-picker-header-title">Max 模式 (全开)</span>
             <label className="model-picker-toggle">
-              <input type="checkbox" defaultChecked />
+              <input
+                type="checkbox"
+                checked={isMaxMode}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setMaxMode(checked);
+                  setPermission(checked ? "full" : "default");
+                }}
+              />
               <span className="toggle-slider" />
             </label>
           </div>
