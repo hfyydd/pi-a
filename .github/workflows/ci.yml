@@ -41,7 +41,14 @@ jobs:
         run: frontend/node_modules/.bin/oxlint src/ frontend/src/
 
       - name: 内嵌前端资产同步检查
-        # dist 重新生成后必须与入库的 frontend-assets.ts 一致，防止忘记 deno task gen:frontend
+        # bundle 字节在 macOS/Linux 间不确定（hash 不同），无法比对内容；
+        # 改为比对文件清单：新增/删除 dist 文件后必须 deno task gen:frontend
         run: |
           deno run --allow-read --allow-write scripts/gen-frontend.ts
-          git diff --exit-code src/ui/frontend-assets.ts
+          committed=$(git show HEAD:src/ui/frontend-assets.ts | grep -oE '^\s*"/[^"]+"' | sort)
+          regenerated=$(grep -oE '^\s*"/[^"]+"' src/ui/frontend-assets.ts | sort)
+          if [ "$committed" != "$regenerated" ]; then
+            echo "::error::入库资产文件清单与 dist 不一致（新增/删除文件后需 deno task gen:frontend）"
+            diff <(echo "$committed") <(echo "$regenerated") || true
+            exit 1
+          fi
