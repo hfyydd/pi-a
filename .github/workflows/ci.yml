@@ -1,0 +1,47 @@
+# CI — 提交与 PR 的质量门（对标路线图验收：deno check / build / lint / test 全绿）
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 后端类型检查
+        run: deno check main.ts dev-window.ts scripts/gen-frontend.ts
+
+      - name: 测试（harness + safety + 集成）
+        # --allow-run：git 工具集成测试在无该权限时自动跳过
+        run: deno test --allow-read --allow-write --allow-env --allow-sys --allow-net=127.0.0.1 --allow-run
+
+      - name: 前端依赖
+        working-directory: frontend
+        run: npm ci
+
+      - name: 前端构建（tsc + vite）
+        working-directory: frontend
+        run: npm run build
+
+      - name: Lint（后端 + 前端，0 error 门禁）
+        run: frontend/node_modules/.bin/oxlint src/ frontend/src/
+
+      - name: 内嵌前端资产同步检查
+        # dist 重新生成后必须与入库的 frontend-assets.ts 一致，防止忘记 deno task gen:frontend
+        run: |
+          deno run --allow-read --allow-write scripts/gen-frontend.ts
+          git diff --exit-code src/ui/frontend-assets.ts
